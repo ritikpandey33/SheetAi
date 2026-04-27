@@ -1,0 +1,196 @@
+"""
+Chat session management endpoints.
+GET  /api/chat/sessions          — list sessions for a sheet
+GET  /api/chat/sessions/{id}/messages — load messages for a session (history view)
+DELETE /api/chat/sessions/{id}   — delete session + cascade messages
+PATCH  /api/chat/sessions/{id}   — rename session title
+"""
+import uuid
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.future import select
+from sqlalchemy import func, delete
+from typing import Optional
+from uuid import UUID
+
+from app.db.session import get_db
+from app.db.models import User, ChatSession, ChatMessage
+from app.api.auth import get_current_user
+
+router = APIRouter()
+
+
+# ── List sessions ─────────────────────────────────────────────────────────────
+
+@router.get("/sessions")
+async def list_sessions(
+    sheet_id: Optional[str] = None,
+    project_id: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return all sessions for the current user, newest first.
+    Filter by sheet_id or project_id if provided.
+    """
+    query = select(ChatSession).where(ChatSession.user_id == current_user.id)
+
+    if sheet_id:
+        query = query.where(ChatSession.sheet_id == sheet_id)
+    elif project_id:
+        query = query.where(ChatSession.project_id == project_id)
+
+    query = query.order_by(ChatSession.created_at.desc())
+    result = await db.execute(query)
+    sessions = result.scalars().all()
+
+    # Get message counts for each session in one query
+    session_ids = [s.id for s in sessions]
+    counts: dict[UUID, int] = {}
+    if session_ids:
+        count_result = await db.execute(
+            select(ChatMessage.session_id, func.count(ChatMessage.id).label("cnt"))
+            .where(ChatMessage.session_id.in_(session_ids))
+            .group_by(ChatMessage.session_id)
+        )
+        for row in count_result:
+            counts[row.session_id] = row.cnt
+
+    return [
+        {
+            "id": str(s.id),
+            "title": s.title or "New conversation",
+            "sheet_id": str(s.sheet_id) if s.sheet_id else None,
+            "project_id": str(s.project_id) if s.project_id else None,
+            "created_at": s.created_at.isoformat(),
+            "message_count": counts.get(s.id, 0),
+        }
+        for s in sessions
+    ]
+
+
+# ── Get messages for a session ────────────────────────────────────────────────
+
+@router.get("/sessions/{session_id}/messages")
+async def get_session_messages(
+    session_id: UUID,
+    limit: int = 20,
+    before_id: Optional[str] = None,  # for "load earlier" pagination
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Return messages for a session (newest page = last `limit` messages).
+    Pass `before_id` to paginate backwards (load earlier messages).
+    """
+    # Verify session belongs to user
+    sess_result = await db.execute(
+        select(ChatSession).where(
+            ChatSession.id == session_id,
+            ChatSession.user_id == current_user.id,
+        )
+    )
+    session = sess_result.scalars().first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    query = (
+        select(ChatMessage)
+        .where(ChatMessage.session_id == session_id)
+        .order_by(ChatMessage.created_at.asc())
+    )
+
+    if before_id:
+        # For "load earlier": fetch messages created before the oldest visible message
+        pivot_result = await db.execute(
+            select(ChatMessage.created_at).where(ChatMessage.id == before_id)
+        )
+        pivot_row = pivot_result.first()
+        if pivot_row:
+            query = query.where(ChatMessage.created_at < pivot_row[0])
+
+    # Always get the last `limit` rows (tail of the ordered set)
+    count_result = await db.execute(
+        select(func.count(ChatMessage.id)).where(ChatMessage.session_id == session_id)
+    )
+    total = count_result.scalar() or 0
+
+    result = await db.execute(query)
+    all_messages = result.scalars().all()
+
+    # Return only the last `limit` messages (most recent)
+    messages_page = all_messages[-limit:] if not before_id else all_messages[-limit:]
+    has_earlier = total > limit if not before_id else len(all_messages) > limit
+
+    return {
+        "session_id": str(session_id),
+        "sheet_id": str(session.sheet_id) if session.sheet_id else None,
+        "title": session.title or "New conversation",
+        "total_count": total,
+        "has_earlier": has_earlier,
+        "messages": [
+            {
+                "id": str(m.id),
+                "role": m.role,
+                "content": m.content or "",
+                "actions_json": m.actions_json or [],
+                "created_at": m.created_at.isoformat(),
+            }
+            for m in messages_page
+        ],
+    }
+
+
+# ── Delete session ────────────────────────────────────────────────────────────
+
+@router.delete("/sessions/{session_id}", status_code=204)
+async def delete_session(
+    session_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete a session and cascade-delete all its messages."""
+    sess_result = await db.execute(
+        select(ChatSession).where(
+            ChatSession.id == session_id,
+            ChatSession.user_id == current_user.id,
+        )
+    )
+    session = sess_result.scalars().first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    # Delete messages first (no DB-level cascade configured)
+    await db.execute(
+        delete(ChatMessage).where(ChatMessage.session_id == session_id)
+    )
+    await db.delete(session)
+    await db.commit()
+
+
+# ── Rename session ────────────────────────────────────────────────────────────
+
+class PatchSessionRequest(BaseModel):
+    title: str
+
+
+@router.patch("/sessions/{session_id}")
+async def rename_session(
+    session_id: UUID,
+    body: PatchSessionRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Rename a session's title."""
+    sess_result = await db.execute(
+        select(ChatSession).where(
+            ChatSession.id == session_id,
+            ChatSession.user_id == current_user.id,
+        )
+    )
+    session = sess_result.scalars().first()
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+
+    session.title = body.title[:80]  # cap at 80 chars
+    await db.commit()
+    return {"id": str(session.id), "title": session.title}
