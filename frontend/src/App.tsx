@@ -1,12 +1,24 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { useEffect } from 'react';
 import { LoginPage } from './pages/LoginPage';
 import { RegisterPage } from './pages/RegisterPage';
 import { SheetPage } from './pages/SheetPage';
+import { DashboardPage } from './pages/DashboardPage';
+import { AnalyticsPage } from './pages/AnalyticsPage';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { Layout } from './components/Layout';
 import UniverTest from './pages/UniverTest';
+import { useUserStore } from './stores/userStore';
 
 function App() {
+  const fetchUser = useUserStore((state) => state.fetchUser);
+
+  // On mount: if there's a token in localStorage, validate it with the backend.
+  // This populates the `user` object so ProtectedRoute can correctly allow access.
+  // If the token is expired/invalid, fetchUser will clear it and redirect to /login.
+  useEffect(() => {
+    fetchUser();
+  }, [fetchUser]);
   return (
     <BrowserRouter>
       <Routes>
@@ -20,10 +32,7 @@ function App() {
           element={
             <ProtectedRoute>
               <Layout>
-                <div className="h-full w-full flex flex-col items-center justify-center text-text-secondary">
-                  <h1 className="text-2xl font-medium text-text-primary mb-2">Welcome to SheetAI</h1>
-                  <p>Select a project or create a new one from the sidebar.</p>
-                </div>
+                <DashboardPage />
               </Layout>
             </ProtectedRoute>
           } 
@@ -39,6 +48,17 @@ function App() {
               </Layout>
             </ProtectedRoute>
           } 
+        />
+        {/* Analytics Route */}
+        <Route
+          path="/analytics"
+          element={
+            <ProtectedRoute>
+              <Layout>
+                <AnalyticsPage />
+              </Layout>
+            </ProtectedRoute>
+          }
         />
       </Routes>
     </BrowserRouter>

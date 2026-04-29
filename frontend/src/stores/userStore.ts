@@ -70,8 +70,9 @@ export const useUserStore = create<UserState>((set) => ({
       const response = await api.get('/api/auth/me');
       set({ user: response.data, isLoading: false });
     } catch (err) {
-      set({ user: null, token: null, isLoading: false });
+      // Backend returned an error (e.g. 401 invalid token) — clear auth state
       localStorage.removeItem('token');
+      set({ user: null, token: null, isLoading: false, error: 'Session expired. Please log in again.' });
     }
   },
 

@@ -18,6 +18,8 @@ import { UniverSheetsPlugin } from '@univerjs/sheets';
 import { UniverSheetsUIPlugin } from '@univerjs/sheets-ui';
 import { UniverDocsPlugin } from '@univerjs/docs';
 import { UniverDocsUIPlugin } from '@univerjs/docs-ui';
+import { UniverFindReplacePlugin } from '@univerjs/find-replace';
+import { UniverSheetsFindReplacePlugin } from '@univerjs/sheets-find-replace';
 
 import '@univerjs/sheets/facade';
 
@@ -104,6 +106,8 @@ export const SpreadsheetShell = ({ sheetData, onUniverReady }: SpreadsheetShellP
     univer.registerPlugin(UniverDocsUIPlugin);
     univer.registerPlugin(UniverSheetsPlugin);
     univer.registerPlugin(UniverSheetsUIPlugin);
+    univer.registerPlugin(UniverFindReplacePlugin);
+    univer.registerPlugin(UniverSheetsFindReplacePlugin);
 
     // Notify SheetPage so it can store the instance for Facade API calls.
     onUniverReady?.(univer);

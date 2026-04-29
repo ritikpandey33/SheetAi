@@ -6,19 +6,17 @@ from app.api.projects import router as projects_router
 
 app = FastAPI(title="SheetAI API", description="AI-first spreadsheet SaaS Backend")
 
-# We will restrict this in production
-origins = [
-    "http://localhost:5173",
-    "http://localhost:5174",
-    "http://localhost:5175",
-    "http://127.0.0.1:5173",
-    "http://127.0.0.1:5174",
-    "http://127.0.0.1:5175",
-]
-
+# In development the Vite proxy eliminates CORS entirely (all requests look same-origin).
+# These explicit origins are for production / direct-API access scenarios.
+# NOTE: Cannot use ["*"] with allow_credentials=True (CORS spec restriction).
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -39,6 +37,8 @@ app.include_router(ai_router, prefix="/api/ai", tags=["AI"])
 from app.api.chat import router as chat_router
 app.include_router(chat_router, prefix="/api/chat", tags=["Chat"])
 
+from app.api.analytics import router as analytics_router
+app.include_router(analytics_router, prefix="/api/analytics", tags=["Analytics"])
 
 
 @app.get("/health")

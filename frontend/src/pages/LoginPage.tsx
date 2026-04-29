@@ -7,14 +7,17 @@ export const LoginPage = () => {
   const [password, setPassword] = useState('');
   const navigate = useNavigate();
   
-  const { login, isLoading, error, token, clearError } = useUserStore();
+  const { login, isLoading, error, user, clearError } = useUserStore();
 
   useEffect(() => {
     clearError();
-    if (token) {
+    // Only redirect if the user is actually authenticated (token + user object loaded).
+    // Checking just `token` causes a redirect loop when a stale/expired token
+    // is in localStorage but the backend rejects it.
+    if (user) {
       navigate('/');
     }
-  }, [token, navigate, clearError]);
+  }, [user, navigate, clearError]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

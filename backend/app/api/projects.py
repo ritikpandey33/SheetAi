@@ -1,19 +1,98 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
+from sqlalchemy.orm import selectinload
 from typing import List
 from uuid import UUID
 
 from app.db.session import get_db
-from app.db.models import Project, User
-from app.schemas.projects import ProjectCreate, ProjectResponse
+from app.db.models import Project, Sheet, User
+from app.schemas.projects import ProjectCreate, ProjectResponse, TemplateRequest, TemplateResponse
 from app.dependencies import get_current_user
+from app.templates.definitions import TEMPLATES, build_template_sheet_data
 
 router = APIRouter()
 
+@router.post("/from-template", response_model=TemplateResponse, status_code=status.HTTP_200_OK)
+async def create_from_template(
+    body: TemplateRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Create a project + pre-filled sheet from a template.
+    If a project with the same name already exists, return existed=True
+    and the first sheet's id from that project.
+    """
+    template = TEMPLATES.get(body.template_id)
+    if not template:
+        raise HTTPException(status_code=400, detail=f"Unknown template: {body.template_id}")
+
+    project_name = template["name"]
+
+    # Check if project with same name already exists for this user
+    existing_result = await db.execute(
+        select(Project)
+        .options(selectinload(Project.sheets))
+        .where(Project.user_id == current_user.id, Project.name == project_name)
+    )
+    existing_project = existing_result.scalars().first()
+
+    if existing_project:
+        # Return the first sheet in the project (if any)
+        first_sheet = existing_project.sheets[0] if existing_project.sheets else None
+        if not first_sheet:
+            # Edge case: project exists but has no sheets — create one
+            sheet_data = build_template_sheet_data(body.template_id)
+            first_sheet = Sheet(
+                project_id=existing_project.id,
+                user_id=current_user.id,
+                name=project_name,
+                sheet_data={"sheets": [sheet_data]},
+                row_count=100,
+                col_count=sheet_data["columnCount"],
+            )
+            db.add(first_sheet)
+            await db.commit()
+            await db.refresh(first_sheet)
+
+        return TemplateResponse(
+            project_id=existing_project.id,
+            sheet_id=first_sheet.id,
+            project_name=project_name,
+            existed=True,
+        )
+
+    # Create new project
+    new_project = Project(name=project_name, user_id=current_user.id)
+    db.add(new_project)
+    await db.flush()  # Get the ID without committing yet
+
+    # Create pre-filled sheet
+    sheet_data = build_template_sheet_data(body.template_id)
+    new_sheet = Sheet(
+        project_id=new_project.id,
+        user_id=current_user.id,
+        name=project_name,
+        sheet_data={"sheets": [sheet_data]},
+        row_count=100,
+        col_count=sheet_data["columnCount"],
+    )
+    db.add(new_sheet)
+    await db.commit()
+    await db.refresh(new_sheet)
+
+    return TemplateResponse(
+        project_id=new_project.id,
+        sheet_id=new_sheet.id,
+        project_name=project_name,
+        existed=False,
+    )
+
+
 @router.post("", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
 async def create_project(
-    project_in: ProjectCreate, 
+    project_in: ProjectCreate,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
@@ -26,7 +105,6 @@ async def create_project(
     await db.refresh(new_project)
     return new_project
 
-from sqlalchemy.orm import selectinload
 
 @router.get("", response_model=List[ProjectResponse])
 async def read_projects(
@@ -51,9 +129,10 @@ async def delete_project(
         select(Project).where(Project.id == project_id, Project.user_id == current_user.id)
     )
     project = result.scalars().first()
-    
+
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-        
+
     await db.delete(project)
     await db.commit()
+
