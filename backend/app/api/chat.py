@@ -4,6 +4,7 @@ GET  /api/chat/sessions          — list sessions for a sheet
 GET  /api/chat/sessions/{id}/messages — load messages for a session (history view)
 DELETE /api/chat/sessions/{id}   — delete session + cascade messages
 PATCH  /api/chat/sessions/{id}   — rename session title
+POST /api/chat/messages/{id}/results — attach real execution outcomes to a message
 """
 import uuid
 from fastapi import APIRouter, Depends, HTTPException
@@ -15,7 +16,7 @@ from typing import Optional
 from uuid import UUID
 
 from app.db.session import get_db
-from app.db.models import User, ChatSession, ChatMessage
+from app.db.models import User, ChatSession, ChatMessage, SheetVersion
 from app.api.auth import get_current_user
 
 router = APIRouter()
@@ -121,23 +122,98 @@ async def get_session_messages(
     messages_page = all_messages[-limit:] if not before_id else all_messages[-limit:]
     has_earlier = total > limit if not before_id else len(all_messages) > limit
 
+    # SheetVersion ids for these messages — lets restored history show working
+    # "Undo to this point" buttons (the linkage always existed in the DB, it
+    # was just never surfaced to the client).
+    version_map: dict = {}
+    page_ids = [m.id for m in messages_page]
+    if page_ids:
+        version_result = await db.execute(
+            select(SheetVersion.message_id, SheetVersion.id).where(
+                SheetVersion.message_id.in_(page_ids)
+            )
+        )
+        for message_id, version_id in version_result:
+            version_map[message_id] = str(version_id)
+
+    # Analytics sessions store the uploaded-file context in sheet_context_snapshot
+    # (sheet sessions store {headers, row_count} there instead — .get() returns None)
+    file_context = None
+    if isinstance(session.sheet_context_snapshot, dict):
+        file_context = session.sheet_context_snapshot.get("file_context")
+
     return {
         "session_id": str(session_id),
         "sheet_id": str(session.sheet_id) if session.sheet_id else None,
         "title": session.title or "New conversation",
         "total_count": total,
         "has_earlier": has_earlier,
+        "file_context": file_context,
         "messages": [
             {
                 "id": str(m.id),
                 "role": m.role,
                 "content": m.content or "",
                 "actions_json": m.actions_json or [],
+                "version_id": version_map.get(m.id),
                 "created_at": m.created_at.isoformat(),
             }
             for m in messages_page
         ],
     }
+
+
+# ── Attach execution results to a message ────────────────────────────────────
+# The frontend executes actions and reports what ACTUALLY happened. Results
+# are merged into actions_json items (shape stays a list, so existing history
+# rendering keeps working) and ai.py includes them in conversation history —
+# closing the write half of the feedback loop with zero extra model calls.
+
+class ActionResult(BaseModel):
+    action: str
+    success: bool
+    error: Optional[str] = None
+
+
+class AttachResultsRequest(BaseModel):
+    results: list[ActionResult]
+
+
+@router.post("/messages/{message_id}/results")
+async def attach_execution_results(
+    message_id: UUID,
+    body: AttachResultsRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    msg_result = await db.execute(
+        select(ChatMessage)
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .where(
+            ChatMessage.id == message_id,
+            ChatSession.user_id == current_user.id,
+        )
+    )
+    message = msg_result.scalars().first()
+    if not message:
+        raise HTTPException(status_code=404, detail="Message not found")
+
+    actions = message.actions_json
+    if not isinstance(actions, list) or not actions:
+        return {"status": "no_actions"}
+
+    # Merge by position — the executor runs actions in the order it received
+    # them, which is the order they were stored.
+    updated = []
+    for i, action in enumerate(actions):
+        if isinstance(action, dict) and i < len(body.results):
+            r = body.results[i]
+            action = {**action, "result": {"success": r.success, "error": r.error}}
+        updated.append(action)
+
+    message.actions_json = updated
+    await db.commit()
+    return {"status": "attached", "count": min(len(actions), len(body.results))}
 
 
 # ── Delete session ────────────────────────────────────────────────────────────

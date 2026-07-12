@@ -12,7 +12,11 @@
  */
 import type { Univer } from '@univerjs/core';
 import { executeAction } from './univerAdapter';
-import type { ActionItem } from '../stores/chatStore';
+
+export interface ActionItem {
+  name: string;
+  params: Record<string, any>;
+}
 
 export interface ExecutionResult {
   total: number;

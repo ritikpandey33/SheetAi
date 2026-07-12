@@ -20,26 +20,43 @@ ALLOWED_ACTIONS = {
     "delete_row":        {"required": ["index", "count"]},
     "insert_column":     {"required": ["index", "count"]},
     "delete_column":     {"required": ["index", "count"]},
-    "sort_range":        {"required": ["range", "by", "direction"]},
-    "remove_duplicates": {"required": ["columns"]},
     "apply_formula":     {"required": ["cell", "formula"]},
     "rename_header":     {"required": ["index", "value"]},
-    "format_cells":      {"required": ["range", "format"]},
     "clear_range":       {"required": ["range"]},
     "rename_sheet":      {"required": ["name"]},
-    "freeze_row":        {"required": ["count"]},
-    "merge_cells":       {"required": ["range"]},
     "create_sheet":      {"required": ["name"]},  # headers is optional
     # Tier 2 — Bulk conditional (executed by frontend against all rows)
     "delete_rows_where":    {"required": ["column", "operator", "value"]},
     "set_cells_where":      {"required": ["column", "operator", "value", "target_column", "new_value"]},
     "highlight_rows_where": {"required": ["column", "operator", "value", "color"]},
     "clear_rows_where":     {"required": ["column", "operator", "value"]},
-    "copy_rows_where":      {"required": ["column", "operator", "value", "target_sheet"]},
     "delete_columns_where": {"required": ["header_names"]},
     "delete_empty_columns": {"required": []},  # no params needed
     # Chat file upload action
     "append_rows":          {"required": ["rows"]},
+    # Facade-backed actions (re-enabled 2026-07-11 — real implementations now)
+    "sort_range":           {"required": ["column"]},          # order optional (asc default)
+    "remove_duplicates":    {"required": []},                  # columns optional (all by default)
+    "format_cells":         {"required": ["range"]},           # bold/italic/underline/font_color/background_color/font_size optional
+    "freeze_row":           {"required": []},                  # count optional (1 by default, 0 = unfreeze)
+    "merge_cells":          {"required": ["range"]},           # direction optional (all|across|vertical)
+    # Server-side tools — resolved in ai.py, never sent to the frontend.
+    # get_product_help: topic optional (missing/unknown → full reference).
+    # read_range: needs 'range' (A1 style) OR 'column' — checked in the tool.
+    # aggregate: 'column' required; 'operation' defaults to sum.
+    "get_product_help":     {"required": []},
+    "read_range":           {"required": []},
+    "aggregate":            {"required": ["column"]},
+}
+
+# Tool actions ai.py resolves server-side; they must never reach the client.
+SERVER_SIDE_TOOLS = {"get_product_help", "read_range", "aggregate"}
+
+# Actions with no implementation. Reported as "not supported" instead of
+# silently swallowed if the model emits one. (sort/dedupe/format/freeze/merge
+# were re-enabled 2026-07-11 with real facade implementations.)
+UNSUPPORTED_ACTIONS = {
+    "copy_rows_where",
 }
 
 
@@ -127,8 +144,11 @@ def validate_actions(gpt_response: dict) -> dict:
     # Normalize actions into canonical list form regardless of GPT's structural quirks
     actions = _normalize_actions(gpt_response["actions"])
 
-    # Validate each normalized action
+    # Validate each normalized action. Anything dropped is REPORTED, not
+    # silently swallowed — the frontend shows dropped actions as failed chips
+    # so the user is never told "done" for an action that never ran.
     validated_actions = []
+    dropped_actions = []
     for action in actions:
         name = action.get("name")
         params = action.get("params", {})
@@ -136,15 +156,22 @@ def validate_actions(gpt_response: dict) -> dict:
         if not name:
             continue
 
+        if name in UNSUPPORTED_ACTIONS:
+            print(f"[Validator] Dropping unsupported action: {name}")
+            dropped_actions.append({"name": name, "reason": "not supported yet"})
+            continue
+
         if name not in ALLOWED_ACTIONS:
-            print(f"[Validator] Skipping unknown action: {name}")
+            print(f"[Validator] Dropping unknown action: {name}")
+            dropped_actions.append({"name": name, "reason": "unknown action"})
             continue
 
         # Check required params
         schema = ALLOWED_ACTIONS[name]
         missing = [p for p in schema["required"] if p not in params]
         if missing:
-            print(f"[Validator] Action '{name}' still missing params after normalization: {missing} — skipping")
+            print(f"[Validator] Action '{name}' still missing params after normalization: {missing} — dropping")
+            dropped_actions.append({"name": name, "reason": f"missing params: {', '.join(missing)}"})
             continue
 
         validated_actions.append({"name": name, "params": params})
@@ -152,4 +179,5 @@ def validate_actions(gpt_response: dict) -> dict:
     return {
         "explanation": gpt_response["explanation"],
         "actions": validated_actions,
+        "dropped_actions": dropped_actions,
     }

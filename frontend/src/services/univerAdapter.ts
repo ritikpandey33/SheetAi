@@ -25,6 +25,35 @@ export function resetFacade() {
   facadeInstance = null;
 }
 
+/**
+ * Subscribe to sheet DATA mutations (manual typing, toolbar formatting,
+ * AI-driven edits, undo/redo — anything that changes cell content or style).
+ * This is the hook that makes MANUAL edits autosave — previously only
+ * AI actions triggered a save and typed edits were lost on refresh.
+ * Returns a disposer; call it when the Univer instance is torn down.
+ */
+export function onSheetMutation(univer: Univer, callback: () => void): () => void {
+  try {
+    const facade = getFacade(univer);
+    const disposable = (facade as any).onCommandExecuted?.((command: any) => {
+      // Only sheet data/style mutations — ignore selection/render/UI operations
+      if (typeof command?.id === 'string' && command.id.startsWith('sheet.mutation.')) {
+        callback();
+      }
+    });
+    if (!disposable) {
+      console.warn('[univerAdapter] onCommandExecuted unavailable — manual-edit autosave disabled');
+      return () => {};
+    }
+    return () => {
+      try { disposable.dispose?.(); } catch { /* already disposed */ }
+    };
+  } catch (e) {
+    console.error('[univerAdapter] Failed to attach mutation listener:', e);
+    return () => {};
+  }
+}
+
 // Helper: convert column letter to 0-based index (A=0, B=1, ..., Z=25, AA=26)
 function colLetterToIndex(col: string): number {
   let result = 0;
@@ -72,33 +101,91 @@ export function getWorkbookSnapshot(univer: Univer): any {
   }
 }
 
+export interface SheetAIContext {
+  headers: string[];
+  sample_rows: string[][];
+  // True extent of the data — the sample is only a format/type hint. The
+  // backend's read_range/aggregate tools handle actual data questions.
+  total_rows: number;
+  total_cols: number;
+  sheet_name: string;
+  // 1-based sheet row where the column headers live. Usually 1, but real
+  // exports sometimes carry junk above the header (e.g. a lone revision
+  // tag in A1) — assuming row 1 breaks both reads and actions.
+  header_row: number;
+}
+
+const EMPTY_CONTEXT: SheetAIContext = {
+  headers: [],
+  sample_rows: [],
+  total_rows: 0,
+  total_cols: 0,
+  sheet_name: '',
+  header_row: 1,
+};
+
+/**
+ * Locate the header row: the EARLIEST of the first 5 rows that is "dense
+ * enough" — count ≥ max(2, 50% of the densest early row). Rules:
+ *  - Data rows below the header can never win: selection is first-qualifying,
+ *    and the header qualifies before anything under it is considered.
+ *  - A 1-cell row (like a lone "1.24" revision tag) can only be the header
+ *    if the whole table is single-column.
+ *  - Normal sheets (row 1 is the header) keep row 1 — the heuristic only
+ *    activates when row 1 is degenerate.
+ * Mirrored in backend app/ai/sheet_tools.py::detect_header_row — keep in sync.
+ */
+export function detectHeaderRow(cellData: Record<string, any>): number {
+  const counts: number[] = [];
+  for (let r = 0; r < 5; r++) {
+    const row = cellData[String(r)];
+    let n = 0;
+    if (row) {
+      for (const k of Object.keys(row)) {
+        const cell = row[k];
+        const v = cell?.v ?? cell?.f;
+        if (v !== null && v !== undefined && String(v).trim() !== '') n++;
+      }
+    }
+    counts.push(n);
+  }
+  const maxCount = Math.max(...counts);
+  if (maxCount <= 0) return 0;
+  if (maxCount === 1) {
+    const first = counts.findIndex((c) => c === 1);
+    return first === -1 ? 0 : first;
+  }
+  const threshold = Math.max(2, Math.ceil(maxCount * 0.5));
+  const idx = counts.findIndex((c) => c >= threshold);
+  return idx === -1 ? 0 : idx;
+}
+
 /**
  * Get cell data for sending context to GPT.
  * Reads from workbook.save() snapshot JSON — the ground truth for cell data.
  * Does NOT rely on getRange().getValue() which can be unreliable on loaded snapshots.
  */
-export function getSheetContext(univer: Univer): {
-  headers: string[];
-  sample_rows: string[][];
-} {
+export function getSheetContext(univer: Univer): SheetAIContext {
   try {
     const facade = getFacade(univer);
     const workbook = facade.getActiveWorkbook();
-    if (!workbook) return { headers: [], sample_rows: [] };
+    if (!workbook) return { ...EMPTY_CONTEXT };
 
     // Use save() — same source as autosave, guaranteed to have current state
     const snapshot = workbook.save();
-    if (!snapshot) return { headers: [], sample_rows: [] };
+    if (!snapshot) return { ...EMPTY_CONTEXT };
 
     // Get active sheet id
     const activeSheet = workbook.getActiveSheet();
     const activeSheetId = activeSheet?.getSheetId?.() ?? snapshot.sheetOrder?.[0];
-    if (!activeSheetId) return { headers: [], sample_rows: [] };
+    if (!activeSheetId) return { ...EMPTY_CONTEXT };
 
     const sheetData = snapshot.sheets?.[activeSheetId];
-    if (!sheetData) return { headers: [], sample_rows: [] };
+    if (!sheetData) return { ...EMPTY_CONTEXT };
+    const sheetName = String(sheetData.name ?? activeSheet?.getSheetName?.() ?? '');
 
-    const cellData = sheetData.cellData ?? {};
+    // Snapshot JSON keys rows/cols as strings; type accordingly
+    const cellData: Record<string, any> = sheetData.cellData ?? {};
 
     // Helper to get cell value from snapshot
     const getCellValue = (row: number, col: number): string => {
@@ -111,23 +198,41 @@ export function getSheetContext(univer: Univer): {
       return val !== null && val !== undefined ? String(val).trim() : '';
     };
 
-    // Find max column by scanning row 0 (header row) across 50 columns
+    // Detect the header row — NOT assumed to be row 1 (real exports carry
+    // junk rows above the header; that assumption broke reads AND actions)
+    const headerRowIdx = detectHeaderRow(cellData);
+
+    // Find max column by scanning the DETECTED header row
+    const headerRowData = cellData[String(headerRowIdx)] ?? {};
+    let scanCols = 0;
+    for (const ck of Object.keys(headerRowData)) {
+      const c = parseInt(ck, 10);
+      if (!isNaN(c) && c + 1 > scanCols) scanCols = c + 1;
+    }
     let lastHeaderCol = -1;
-    for (let c = 0; c < 50; c++) {
-      if (getCellValue(0, c) !== '') lastHeaderCol = c;
+    for (let c = 0; c < scanCols; c++) {
+      if (getCellValue(headerRowIdx, c) !== '') lastHeaderCol = c;
     }
 
-    if (lastHeaderCol === -1) return { headers: [], sample_rows: [] };
+    // True data extent — total_rows = rows BELOW the header row
+    const { maxRow, maxCol } = getDataExtent(cellData);
+    const total_rows = Math.max(maxRow - headerRowIdx, 0);
+    const total_cols = maxCol + 1;
+    const header_row = headerRowIdx + 1; // 1-based for the prompt
+
+    if (lastHeaderCol === -1) {
+      return { ...EMPTY_CONTEXT, total_rows, total_cols, sheet_name: sheetName, header_row };
+    }
 
     // Build headers array (includes empty strings for gap columns)
     const headers: string[] = [];
     for (let c = 0; c <= lastHeaderCol; c++) {
-      headers.push(getCellValue(0, c));
+      headers.push(getCellValue(headerRowIdx, c));
     }
 
-    // Build sample rows (rows 1-5, up to 5 rows)
+    // Sample rows: first 5 rows BELOW the header — FORMAT/TYPE hint only
     const sample_rows: string[][] = [];
-    for (let r = 1; r <= 5; r++) {
+    for (let r = headerRowIdx + 1; r <= headerRowIdx + 5; r++) {
       const rowData: string[] = [];
       for (let c = 0; c <= lastHeaderCol; c++) {
         rowData.push(getCellValue(r, c));
@@ -137,11 +242,11 @@ export function getSheetContext(univer: Univer): {
       }
     }
 
-    console.log('[univerAdapter] getSheetContext: headers =', headers);
-    return { headers, sample_rows };
+    console.log('[univerAdapter] getSheetContext:', { headers, total_rows, header_row, sheet_name: sheetName });
+    return { headers, sample_rows, total_rows, total_cols, sheet_name: sheetName, header_row };
   } catch (e) {
     console.error('[univerAdapter] Failed to get sheet context:', e);
-    return { headers: [], sample_rows: [] };
+    return { ...EMPTY_CONTEXT };
   }
 }
 
@@ -171,7 +276,8 @@ export function executeAction(
     // workbook.save() is the canonical source of truth.
     const snap = workbook.save();
     const activeSheetId = sheet.getSheetId?.() ?? snap?.sheetOrder?.[0] ?? '';
-    const snapCellData = snap?.sheets?.[activeSheetId]?.cellData ?? {};
+    // Snapshot JSON keys rows/cols as strings; type accordingly
+    const snapCellData: Record<string, any> = snap?.sheets?.[activeSheetId]?.cellData ?? {};
 
     /**
      * Read a cell value from the snapshot. Works for ALL cells regardless of origin.
@@ -184,6 +290,15 @@ export function executeAction(
       const val = cell.v ?? cell.f ?? '';
       return val !== null && val !== undefined ? String(val).trim() : '';
     };
+
+    // True data extent — exact bounds for every bulk operation below
+    const { maxRow, maxCol } = getDataExtent(snapCellData);
+
+    // Header row (NOT assumed to be row 0) + first data row. Every bulk
+    // operation below must respect these or it will match/sort/mutate the
+    // header and any junk rows above it.
+    const headerRowIdx = detectHeaderRow(snapCellData);
+    const dataStart = headerRowIdx + 1;
 
     switch (actionName) {
       case 'set_cell': {
@@ -202,12 +317,14 @@ export function executeAction(
       }
 
       case 'insert_row': {
+        // index = 0-based position where the new row(s) APPEAR; the row
+        // currently at that index shifts down. (insertRowAfter placed the
+        // row one slot too low — an AI plan like "insert a row at the top"
+        // then wrote its content over the header. insertRowBefore is exact.)
         const { index, count } = params;
-        sheet.insertRowAfter(index);
-        // Insert additional rows if count > 1
-        for (let i = 1; i < count; i++) {
-          sheet.insertRowAfter(index + i);
-        }
+        sheet.insertRowsBefore
+          ? sheet.insertRowsBefore(index, count || 1)
+          : Array.from({ length: count || 1 }).forEach(() => sheet.insertRowBefore(index));
         return true;
       }
 
@@ -218,11 +335,11 @@ export function executeAction(
       }
 
       case 'insert_column': {
+        // Same exact-position semantics as insert_row (see above)
         const { index, count } = params;
-        sheet.insertColumnAfter(index);
-        for (let i = 1; i < count; i++) {
-          sheet.insertColumnAfter(index + i);
-        }
+        sheet.insertColumnsBefore
+          ? sheet.insertColumnsBefore(index, count || 1)
+          : Array.from({ length: count || 1 }).forEach(() => sheet.insertColumnBefore(index));
         return true;
       }
 
@@ -234,7 +351,7 @@ export function executeAction(
 
       case 'rename_header': {
         const { index, value } = params;
-        sheet.getRange(0, index)?.setValue(value);
+        sheet.getRange(headerRowIdx, index)?.setValue(value);
         return true;
       }
 
@@ -283,14 +400,15 @@ export function executeAction(
 
       case 'delete_rows_where': {
         const { column, operator, value } = params;
-        const colIdx = findColumnIndex(getCellVal, column);
+        const colIdx = findColumnIndex(getCellVal, maxCol, column, headerRowIdx);
         if (colIdx === -1) {
           console.error(`[univerAdapter] Column '${column}' not found`);
           return false;
         }
-        const lastRow = getLastDataRow(getCellVal, colIdx);
+        // Scan the FULL data extent bottom-up — blank cells in the condition
+        // column simply don't match (and is_empty now works correctly).
         let deletedCount = 0;
-        for (let r = lastRow; r >= 1; r--) {
+        for (let r = maxRow; r >= dataStart; r--) {
           if (matchesCondition(getCellVal(r, colIdx), operator, value)) {
             sheet.deleteRows(r, 1);
             deletedCount++;
@@ -302,15 +420,14 @@ export function executeAction(
 
       case 'set_cells_where': {
         const { column, operator, value, target_column, new_value } = params;
-        const condColIdx = findColumnIndex(getCellVal, column);
-        const targetColIdx = findColumnIndex(getCellVal, target_column);
+        const condColIdx = findColumnIndex(getCellVal, maxCol, column, headerRowIdx);
+        const targetColIdx = findColumnIndex(getCellVal, maxCol, target_column, headerRowIdx);
         if (condColIdx === -1 || targetColIdx === -1) {
           console.error(`[univerAdapter] Column not found: cond='${column}' target='${target_column}'`);
           return false;
         }
-        const lastRow2 = getLastDataRow(getCellVal, condColIdx);
         let updatedCount = 0;
-        for (let r = 1; r <= lastRow2; r++) {
+        for (let r = dataStart; r <= maxRow; r++) {
           if (matchesCondition(getCellVal(r, condColIdx), operator, value)) {
             sheet.getRange(r, targetColIdx)?.setValue(new_value);
             updatedCount++;
@@ -322,22 +439,24 @@ export function executeAction(
 
       case 'highlight_rows_where': {
         const { column, operator: op3, value: val3 } = params;
-        const colIdx3 = findColumnIndex(getCellVal, column);
+        const colIdx3 = findColumnIndex(getCellVal, maxCol, column, headerRowIdx);
         if (colIdx3 === -1) return false;
-        const lastRow3 = getLastDataRow(getCellVal, colIdx3);
+        // Honesty guard: if this Univer build's facade can't set backgrounds,
+        // FAIL the action instead of "succeeding" without any visible change.
+        const probeRange = sheet.getRange(0, 0);
+        if (!probeRange || typeof (probeRange as any).setBackgroundColor !== 'function') {
+          console.warn('[univerAdapter] highlight_rows_where: setBackgroundColor not available in this Univer facade');
+          return false;
+        }
         let highlightCount = 0;
-        for (let r = 1; r <= lastRow3; r++) {
+        for (let r = dataStart; r <= maxRow; r++) {
           if (matchesCondition(getCellVal(r, colIdx3), op3, val3)) {
             highlightCount++;
             try {
-              const totalCols = getHeaderCount(getCellVal);
-              for (let c = 0; c < totalCols; c++) {
-                const range = sheet.getRange(r, c);
-                if (range && typeof (range as any).setBackgroundColor === 'function') {
-                  (range as any).setBackgroundColor(params.color || '#FFEB3B');
-                }
+              for (let c = 0; c <= maxCol; c++) {
+                (sheet.getRange(r, c) as any)?.setBackgroundColor(params.color || '#FFEB3B');
               }
-            } catch { /* formatting not supported yet */ }
+            } catch { /* per-cell failure — keep going */ }
           }
         }
         console.log(`[univerAdapter] highlight_rows_where: matched ${highlightCount} rows`);
@@ -346,14 +465,12 @@ export function executeAction(
 
       case 'clear_rows_where': {
         const { column, operator: op4, value: val4 } = params;
-        const colIdx4 = findColumnIndex(getCellVal, column);
+        const colIdx4 = findColumnIndex(getCellVal, maxCol, column, headerRowIdx);
         if (colIdx4 === -1) return false;
-        const lastRow4 = getLastDataRow(getCellVal, colIdx4);
-        const totalCols4 = getHeaderCount(getCellVal);
         let clearedCount = 0;
-        for (let r = 1; r <= lastRow4; r++) {
+        for (let r = dataStart; r <= maxRow; r++) {
           if (matchesCondition(getCellVal(r, colIdx4), op4, val4)) {
-            for (let c = 0; c < totalCols4; c++) {
+            for (let c = 0; c <= maxCol; c++) {
               sheet.getRange(r, c)?.setValue('');
             }
             clearedCount++;
@@ -363,12 +480,6 @@ export function executeAction(
         return true;
       }
 
-      case 'copy_rows_where': {
-        // For now, log a warning — copy to another sheet requires creating sheets
-        console.warn('[univerAdapter] copy_rows_where not yet implemented');
-        return false;
-      }
-
       case 'delete_columns_where': {
         const { header_names } = params;
         if (!Array.isArray(header_names) || header_names.length === 0) {
@@ -376,8 +487,8 @@ export function executeAction(
           return false;
         }
         const indicesToDelete: number[] = [];
-        for (let c = 0; c < 50; c++) {
-          const headerStr = getCellVal(0, c);
+        for (let c = 0; c <= maxCol; c++) {
+          const headerStr = getCellVal(headerRowIdx, c);
           if (headerStr === '') continue;
           if (header_names.some((name: string) => name.trim().toLowerCase() === headerStr.toLowerCase())) {
             indicesToDelete.push(c);
@@ -396,21 +507,13 @@ export function executeAction(
       }
 
       case 'delete_empty_columns': {
-        // Find all columns where row 0 (header) is empty — scan up to col 50
+        // A column is "empty" if its header cell (row 0) is blank; only
+        // columns left of the last named header are candidates.
         const emptyColIndices: number[] = [];
-        for (let c = 0; c < 50; c++) {
-          const headerVal = getCellVal(0, c);
-          if (headerVal === '') {
-            emptyColIndices.push(c);
-          } else {
-            // Stop scanning once we hit the first non-empty col after a gap of 5+
-            // Actually keep scanning — there may be gaps mid-sheet
-          }
-        }
-        // Only delete up to the last header column (don't delete trailing blank space)
         let lastHeaderCol = -1;
-        for (let c = 49; c >= 0; c--) {
-          if (getCellVal(0, c) !== '') { lastHeaderCol = c; break; }
+        for (let c = 0; c <= maxCol; c++) {
+          if (getCellVal(headerRowIdx, c) === '') emptyColIndices.push(c);
+          else lastHeaderCol = c;
         }
         const toDelete = emptyColIndices.filter(c => c < lastHeaderCol);
         if (toDelete.length === 0) {
@@ -426,13 +529,124 @@ export function executeAction(
         return true;
       }
 
-      case 'sort_range':
-      case 'remove_duplicates':
-      case 'format_cells':
-      case 'freeze_row':
+      // ── Re-enabled as real facade mappings (Univer 0.21 + sort plugin) ──
+
+      case 'sort_range': {
+        // Sort the data region (rows below the header) by a named column.
+        const { column, order } = params;
+        const colIdx = findColumnIndex(getCellVal, maxCol, column, headerRowIdx);
+        if (colIdx === -1) {
+          console.error(`[univerAdapter] sort_range: column '${column}' not found`);
+          return false;
+        }
+        if (maxRow < dataStart) {
+          console.warn('[univerAdapter] sort_range: no data rows to sort');
+          return true;
+        }
+        const dataRange = sheet.getRange(dataStart, 0, maxRow - headerRowIdx, maxCol + 1);
+        if (!dataRange || typeof (dataRange as any).sort !== 'function') {
+          console.error('[univerAdapter] sort_range: FRange.sort unavailable (sort plugin missing?)');
+          return false;
+        }
+        // PDF-imported sheets store numbers as STRINGS, which Univer sorts
+        // lexicographically (93, 88, 7, 68…). Coerce numeric-looking cells
+        // in the sort column to real numbers first — conservative pattern:
+        // leading-zero IDs, currency, separators stay text.
+        let coerced = 0;
+        for (let r = dataStart; r <= maxRow; r++) {
+          const raw = getCellVal(r, colIdx);
+          if (raw !== '' && /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(raw)) {
+            const num = Number(raw);
+            if (Number.isFinite(num) && String(num) === raw) {
+              sheet.getRange(r, colIdx)?.setValue(num);
+              coerced++;
+            }
+          }
+        }
+        // FRange.sort column index is relative to the range's first column (0 here)
+        (dataRange as any).sort({ column: colIdx, ascending: order !== 'desc' });
+        console.log(`[univerAdapter] sort_range: sorted by '${column}' ${order === 'desc' ? 'desc' : 'asc'} (${coerced} cells coerced to numbers)`);
+        return true;
+      }
+
+      case 'remove_duplicates': {
+        // No facade function exists for this — composed from the snapshot:
+        // key rows by the selected columns (all columns when unspecified),
+        // keep the first occurrence, delete the rest bottom-up.
+        const { columns } = params;
+        let keyCols: number[];
+        if (Array.isArray(columns) && columns.length > 0) {
+          keyCols = columns.map((name: string) => findColumnIndex(getCellVal, maxCol, name, headerRowIdx));
+          if (keyCols.some((c) => c === -1)) {
+            console.error(`[univerAdapter] remove_duplicates: column not found in ${columns}`);
+            return false;
+          }
+        } else {
+          keyCols = Array.from({ length: maxCol + 1 }, (_, c) => c);
+        }
+        const seen = new Set<string>();
+        const dupRows: number[] = [];
+        for (let r = dataStart; r <= maxRow; r++) {
+          const vals = keyCols.map((c) => getCellVal(r, c).toLowerCase());
+          if (vals.every((v) => v === '')) continue; // ignore fully-empty rows
+          const key = vals.join(''); // separator that can't appear in cell text
+          if (seen.has(key)) dupRows.push(r);
+          else seen.add(key);
+        }
+        for (let i = dupRows.length - 1; i >= 0; i--) {
+          sheet.deleteRows(dupRows[i], 1);
+        }
+        console.log(`[univerAdapter] remove_duplicates: removed ${dupRows.length} duplicate rows`);
+        return true;
+      }
+
+      case 'format_cells': {
+        const { range: rangeStr } = params;
+        if (!rangeStr) {
+          console.error('[univerAdapter] format_cells: range is required');
+          return false;
+        }
+        const r = parseRange(rangeStr);
+        const fr: any = sheet.getRange(
+          r.startRow, r.startCol, r.endRow - r.startRow + 1, r.endCol - r.startCol + 1
+        );
+        if (!fr) return false;
+        if (params.bold !== undefined) fr.setFontWeight(params.bold ? 'bold' : 'normal');
+        if (params.italic !== undefined) fr.setFontStyle(params.italic ? 'italic' : 'normal');
+        if (params.underline !== undefined) fr.setFontLine(params.underline ? 'underline' : 'none');
+        if (params.font_color) fr.setFontColor(params.font_color);
+        if (params.background_color) fr.setBackground(params.background_color);
+        if (params.font_size) fr.setFontSize(Number(params.font_size));
+        console.log(`[univerAdapter] format_cells: styled ${rangeStr}`);
+        return true;
+      }
+
+      case 'freeze_row': {
+        // count = how many top rows to freeze; 0 = unfreeze
+        const count = Number(params.count ?? 1);
+        const ws: any = sheet;
+        if (count <= 0) {
+          if (typeof ws.cancelFreeze === 'function') ws.cancelFreeze();
+          else ws.setFrozenRows(0);
+        } else {
+          ws.setFrozenRows(count);
+        }
+        console.log(`[univerAdapter] freeze_row: frozen top ${count} row(s)`);
+        return true;
+      }
+
       case 'merge_cells': {
-        console.warn(`[univerAdapter] Action '${actionName}' not yet implemented`);
-        return false;
+        const { range: rangeStr, direction } = params;
+        const r = parseRange(rangeStr);
+        const fr: any = sheet.getRange(
+          r.startRow, r.startCol, r.endRow - r.startRow + 1, r.endCol - r.startCol + 1
+        );
+        if (!fr) return false;
+        if (direction === 'across') fr.mergeAcross();
+        else if (direction === 'vertical') fr.mergeVertically();
+        else fr.merge();
+        console.log(`[univerAdapter] merge_cells: merged ${rangeStr}${direction ? ` (${direction})` : ''}`);
+        return true;
       }
 
       case 'append_rows': {
@@ -442,13 +656,10 @@ export function executeAction(
           return true;
         }
 
-        // Find the first completely empty row (check col 0) starting after header row
-        let nextRow = 1;
-        while (getCellVal(nextRow, 0) !== '') {
-          nextRow++;
-          // Safety cap — stop at 100000 rows
-          if (nextRow > 100000) break;
-        }
+        // Append after the last row containing ANY data (not just column A —
+        // the old column-A scan could overwrite rows that were blank in A but
+        // populated elsewhere). Minimum row 1 so headers are never overwritten.
+        const nextRow = Math.max(maxRow + 1, dataStart);
 
         // Write all rows in a single bulk setValues call
         const numRows = rows.length;
@@ -478,46 +689,54 @@ export function executeAction(
 // ── Tier 2 Helpers ──────────────────────────────────────────────────────
 
 /**
+ * Compute the true data extent of a sheet from its snapshot cellData.
+ * The snapshot enumerates every populated cell, so this is exact — no
+ * scanning loops, no arbitrary 50-column / 10,000-row caps, and crucially
+ * no "stop at the first blank cell" behavior (which used to silently
+ * exclude every row below a gap from bulk operations).
+ * Returns { maxRow: -1, maxCol: -1 } for a completely empty sheet.
+ */
+function getDataExtent(cellData: Record<string, any>): { maxRow: number; maxCol: number } {
+  let maxRow = -1;
+  let maxCol = -1;
+  for (const rowKey of Object.keys(cellData)) {
+    const r = parseInt(rowKey, 10);
+    if (isNaN(r)) continue;
+    const row = cellData[rowKey];
+    if (!row) continue;
+    let rowHasData = false;
+    for (const colKey of Object.keys(row)) {
+      const cell = row[colKey];
+      const v = cell?.v ?? cell?.f;
+      if (v !== null && v !== undefined && String(v).trim() !== '') {
+        rowHasData = true;
+        const c = parseInt(colKey, 10);
+        if (!isNaN(c) && c > maxCol) maxCol = c;
+      }
+    }
+    if (rowHasData && r > maxRow) maxRow = r;
+  }
+  return { maxRow, maxCol };
+}
+
+/**
  * Find column index by header name (case-insensitive).
  * Uses snapshot-based getCellVal to avoid Facade read issues.
  * Returns -1 if not found.
  */
-function findColumnIndex(getCellVal: (row: number, col: number) => string, columnName: string): number {
-  for (let c = 0; c < 50; c++) {
-    const val = getCellVal(0, c);
+function findColumnIndex(
+  getCellVal: (row: number, col: number) => string,
+  maxCol: number,
+  columnName: string,
+  headerRow: number
+): number {
+  for (let c = 0; c <= maxCol; c++) {
+    const val = getCellVal(headerRow, c);
     if (val.toLowerCase() === columnName.trim().toLowerCase()) {
       return c;
     }
   }
   return -1;
-}
-
-/**
- * Get the last row with data in the given column.
- * Uses snapshot-based getCellVal.
- */
-function getLastDataRow(getCellVal: (row: number, col: number) => string, colIdx: number): number {
-  let lastRow = 0;
-  for (let r = 1; r < 10000; r++) {
-    const val = getCellVal(r, colIdx);
-    if (val === '') break;
-    lastRow = r;
-  }
-  return lastRow;
-}
-
-/**
- * Count headers in row 0 — finds last non-empty column, ignores gaps.
- * Uses snapshot-based getCellVal.
- */
-function getHeaderCount(getCellVal: (row: number, col: number) => string): number {
-  let lastNonEmpty = 0;
-  for (let c = 0; c < 50; c++) {
-    if (getCellVal(0, c) !== '') {
-      lastNonEmpty = c + 1;
-    }
-  }
-  return lastNonEmpty;
 }
 
 /**
