@@ -44,7 +44,7 @@ interface ProjectState {
   deleteProject: (id: string) => Promise<boolean>;
 }
 
-export const useProjectStore = create<ProjectState>((set, get) => ({
+export const useProjectStore = create<ProjectState>((set) => ({
   projects: [],
   isLoading: false,
   error: null,
