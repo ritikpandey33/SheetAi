@@ -13,7 +13,7 @@ interface TablePreviewModalProps {
   fileName: string;
   tables: TablePreview[];
   onClose: () => void;
-  onSheetsCreated: (sheetId: string) => void;
+  onSheetsCreated: (sheetId: string, projectId?: string) => void;
 }
 
 export const TablePreviewModal = ({
@@ -58,7 +58,7 @@ export const TablePreviewModal = ({
       const response = await api.post(`/api/files/${fileId}/create-sheets`, {
         selected_indices: Array.from(selectedIndices),
       });
-      onSheetsCreated(response.data.sheet_id);
+      onSheetsCreated(response.data.sheet_id, response.data.project_id);
     } catch (err: any) {
       setError(err.response?.data?.detail || 'Failed to create sheets');
     } finally {

@@ -10,7 +10,6 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@assistant-ui/react": "^0.12.25",
     "@duckdb/duckdb-wasm": "^1.33.1-dev45.0",
     "@univerjs/core": "^0.21.0",
     "@univerjs/design": "^0.21.0",
@@ -22,6 +21,10 @@
     "@univerjs/icons": "^1.1.1",
     "@univerjs/sheets": "^0.21.0",
     "@univerjs/sheets-find-replace": "^0.21.1",
+    "@univerjs/sheets-formula": "^0.21.1",
+    "@univerjs/sheets-formula-ui": "^0.21.1",
+    "@univerjs/sheets-sort": "^0.21.1",
+    "@univerjs/sheets-sort-ui": "^0.21.1",
     "@univerjs/sheets-ui": "^0.21.0",
     "@univerjs/ui": "^0.21.0",
     "axios": "^1.15.2",
@@ -30,7 +33,9 @@
     "lucide-react": "^1.8.0",
     "react": "^19.2.5",
     "react-dom": "^19.2.5",
+    "react-markdown": "^10.1.0",
     "react-router-dom": "^7.14.2",
+    "remark-gfm": "^4.0.1",
     "xlsx": "^0.18.5",
     "zustand": "^5.0.12"
   },

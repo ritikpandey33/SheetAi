@@ -20,14 +20,26 @@ import { UniverDocsPlugin } from '@univerjs/docs';
 import { UniverDocsUIPlugin } from '@univerjs/docs-ui';
 import { UniverFindReplacePlugin } from '@univerjs/find-replace';
 import { UniverSheetsFindReplacePlugin } from '@univerjs/sheets-find-replace';
+// The formula plugins are REQUIRED for cell editing: sheets-formula-ui is what
+// registers the editor component (EMBEDDING_FORMULA_EDITOR_COMPONENT_KEY) that
+// sheets-ui's cell editor and formula bar render. Without them, double-click
+// silently does nothing and the formula bar stays empty.
+import { UniverSheetsFormulaPlugin } from '@univerjs/sheets-formula';
+import { UniverSheetsFormulaUIPlugin } from '@univerjs/sheets-formula-ui';
+import { UniverSheetsSortPlugin } from '@univerjs/sheets-sort';
+import { UniverSheetsSortUIPlugin } from '@univerjs/sheets-sort-ui';
 
 import '@univerjs/sheets/facade';
+// Adds FRange.sort() — required by the sort_range AI action
+import '@univerjs/sheets-sort/facade';
 
 import DesignEnUS from '@univerjs/design/lib/locale/en-US';
 import UIEnUS from '@univerjs/ui/lib/locale/en-US';
 import SheetsEnUS from '@univerjs/sheets/lib/locale/en-US';
 import SheetsUIEnUS from '@univerjs/sheets-ui/lib/locale/en-US';
 import DocsUIEnUS from '@univerjs/docs-ui/lib/locale/en-US';
+import SheetsFormulaUIEnUS from '@univerjs/sheets-formula-ui/locale/en-US';
+import SheetsSortUIEnUS from '@univerjs/sheets-sort-ui/locale/en-US';
 
 interface SpreadsheetShellProps {
   sheetData: any;
@@ -37,30 +49,48 @@ interface SpreadsheetShellProps {
 const CONTAINER_ID = 'univer-spreadsheet-container';
 
 // Normalise raw sheet_data JSON into the shape Univer expects.
+// Two shapes exist in the DB: the PDF parser writes a dict keyed by sheet id
+// (plus sheetOrder), while templates write `{"sheets": [...]}` as an ARRAY.
+// Univer requires the sheets map keys, each sheet's `id`, and sheetOrder to
+// all agree — any mismatch renders a degenerate one-cell grid.
 const buildCleanData = (sheetData: any) => {
-  const firstSheetId = sheetData?.sheets
-    ? Object.keys(sheetData.sheets)[0]
-    : 'sheet-1';
-
   const cleanData: any = {
     id: sheetData?.id || 'workbook-1',
     name: sheetData?.name || 'Sheet',
-    sheetOrder: sheetData?.sheetOrder || [firstSheetId],
-    sheets: {},
+    sheetOrder: [] as string[],
+    sheets: {} as Record<string, any>,
   };
 
-  if (sheetData?.sheets) {
-    for (const key of Object.keys(sheetData.sheets)) {
-      const s = sheetData.sheets[key];
-      cleanData.sheets[key] = {
-        id: s.id,
-        name: s.name,
-        cellData: s.cellData ?? {},
-        rowCount: s.rowCount || 1000,
-        columnCount: s.columnCount || 20,
-      };
-    }
-  }
+  const rawSheets = sheetData?.sheets;
+  const entries: any[] = Array.isArray(rawSheets)
+    ? rawSheets
+    : rawSheets
+      ? Object.entries(rawSheets).map(([key, s]: [string, any]) => ({
+          ...(s as object),
+          id: s?.id || key,
+        }))
+      : [];
+
+  entries.forEach((s: any, i: number) => {
+    const id = s?.id || `sheet-${i + 1}`;
+    cleanData.sheets[id] = {
+      id,
+      name: s?.name || `Sheet ${i + 1}`,
+      cellData: s?.cellData ?? {},
+      rowCount: s?.rowCount || 1000,
+      columnCount: s?.columnCount || 20,
+    };
+  });
+
+  // Keep the declared order only when it references every normalised sheet
+  const declared = Array.isArray(sheetData?.sheetOrder)
+    ? sheetData.sheetOrder.filter((id: string) => cleanData.sheets[id])
+    : [];
+  cleanData.sheetOrder =
+    declared.length === Object.keys(cleanData.sheets).length && declared.length > 0
+      ? declared
+      : Object.keys(cleanData.sheets);
+
   return cleanData;
 };
 
@@ -88,7 +118,9 @@ export const SpreadsheetShell = ({ sheetData, onUniverReady }: SpreadsheetShellP
           UIEnUS,
           SheetsEnUS,
           SheetsUIEnUS,
-          DocsUIEnUS
+          DocsUIEnUS,
+          SheetsFormulaUIEnUS,
+          SheetsSortUIEnUS
         ),
       },
     });
@@ -106,6 +138,10 @@ export const SpreadsheetShell = ({ sheetData, onUniverReady }: SpreadsheetShellP
     univer.registerPlugin(UniverDocsUIPlugin);
     univer.registerPlugin(UniverSheetsPlugin);
     univer.registerPlugin(UniverSheetsUIPlugin);
+    univer.registerPlugin(UniverSheetsFormulaPlugin);
+    univer.registerPlugin(UniverSheetsFormulaUIPlugin);
+    univer.registerPlugin(UniverSheetsSortPlugin);
+    univer.registerPlugin(UniverSheetsSortUIPlugin);
     univer.registerPlugin(UniverFindReplacePlugin);
     univer.registerPlugin(UniverSheetsFindReplacePlugin);
 

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { ProjectList } from './ProjectList';
 import { UploadModal } from './UploadModal';
 

@@ -144,21 +144,22 @@ export const ProjectList = ({ onUploadClick }: ProjectListProps) => {
     }
   };
 
-  const handleSheetsCreated = (sheetId: string) => {
-    setPreviewFile(null);
-    fetchProjects();
-    // Navigate to the new sheet
+  const handleSheetsCreated = async (sheetId: string, projectId?: string) => {
     const file = previewFile;
-    if (file) {
-      // Find the project containing this file
-      for (const project of projects) {
-        for (const f of project.files || []) {
-          if (f.id === file.fileId) {
-            navigate(`/projects/${project.id}/sheets/${sheetId}`);
-            return;
-          }
-        }
-      }
+    setPreviewFile(null);
+    // Refresh FIRST so the sidebar shows the new sheet and the file's updated
+    // status ("done") before we navigate away.
+    await fetchProjects();
+    // Prefer the project_id the backend returned with the created sheet;
+    // fall back to scanning the (possibly stale) projects list only if the
+    // backend didn't send it.
+    const pid =
+      projectId ??
+      projects.find((p) => (p.files || []).some((f) => f.id === file?.fileId))?.id;
+    if (pid) {
+      navigate(`/projects/${pid}/sheets/${sheetId}`);
+    } else {
+      console.error('[ProjectList] Sheet created but no project id resolved — staying put');
     }
   };
 
@@ -277,7 +278,7 @@ export const ProjectList = ({ onUploadClick }: ProjectListProps) => {
                         className="flex items-center gap-2 py-[6px] px-2 text-[12.5px] text-accent-green hover:text-text-primary border-l border-border ml-1 transition-colors"
                       >
                         <Upload size={12} />
-                        Upload a PDF
+                        Upload a file
                       </button>
                     </div>
                   ) : (

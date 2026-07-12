@@ -5,6 +5,7 @@ import { RegisterPage } from './pages/RegisterPage';
 import { SheetPage } from './pages/SheetPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { AnalyticsPage } from './pages/AnalyticsPage';
+import { SettingsPage } from './pages/SettingsPage';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { Layout } from './components/Layout';
 import UniverTest from './pages/UniverTest';
@@ -56,6 +57,17 @@ function App() {
             <ProtectedRoute>
               <Layout>
                 <AnalyticsPage />
+              </Layout>
+            </ProtectedRoute>
+          }
+        />
+        {/* Settings Route */}
+        <Route
+          path="/settings"
+          element={
+            <ProtectedRoute>
+              <Layout>
+                <SettingsPage />
               </Layout>
             </ProtectedRoute>
           }

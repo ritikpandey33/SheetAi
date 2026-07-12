@@ -103,7 +103,18 @@ async def create_project(
     db.add(new_project)
     await db.commit()
     await db.refresh(new_project)
-    return new_project
+    # Build the response explicitly: returning the ORM object would make
+    # Pydantic touch .sheets/.files, which lazy-load AFTER the commit and
+    # raise MissingGreenlet under async SQLAlchemy — a 500 on a project that
+    # was in fact created. A brand-new project has no sheets or files.
+    return ProjectResponse(
+        id=new_project.id,
+        name=new_project.name,
+        created_at=new_project.created_at,
+        updated_at=new_project.updated_at,
+        sheets=[],
+        files=[],
+    )
 
 
 @router.get("", response_model=List[ProjectResponse])

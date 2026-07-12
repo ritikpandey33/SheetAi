@@ -12,6 +12,8 @@ import { UniverSheetsPlugin } from '@univerjs/sheets';
 import { UniverSheetsUIPlugin } from '@univerjs/sheets-ui';
 import { UniverDocsPlugin } from '@univerjs/docs';
 import { UniverDocsUIPlugin } from '@univerjs/docs-ui';
+import { UniverSheetsFormulaPlugin } from '@univerjs/sheets-formula';
+import { UniverSheetsFormulaUIPlugin } from '@univerjs/sheets-formula-ui';
 
 import DesignEnUS from '@univerjs/design/lib/locale/en-US';
 import UIEnUS from '@univerjs/ui/lib/locale/en-US';
@@ -72,6 +74,8 @@ export default function UniverTest() {
     univer.registerPlugin(UniverDocsUIPlugin);
     univer.registerPlugin(UniverSheetsPlugin);
     univer.registerPlugin(UniverSheetsUIPlugin);
+    univer.registerPlugin(UniverSheetsFormulaPlugin);
+    univer.registerPlugin(UniverSheetsFormulaUIPlugin);
 
     univer.createUnit(UniverInstanceType.UNIVER_SHEET, MOCK_DATA);
     console.log('[UniverTest] ✓ Initialized successfully');

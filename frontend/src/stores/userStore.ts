@@ -12,6 +12,10 @@ interface UserState {
   user: User | null;
   token: string | null;
   isLoading: boolean;
+  // true once the initial token validation has finished (success OR failure).
+  // ProtectedRoute must not redirect to /login before this — doing so loses
+  // the deep-linked URL on every page refresh.
+  authChecked: boolean;
   error: string | null;
   
   // Actions
@@ -26,6 +30,7 @@ export const useUserStore = create<UserState>((set) => ({
   user: null,
   token: localStorage.getItem('token'),
   isLoading: false,
+  authChecked: false,
   error: null,
 
   login: async (email, password) => {
@@ -63,16 +68,19 @@ export const useUserStore = create<UserState>((set) => ({
 
   fetchUser: async () => {
     const token = useUserStore.getState().token;
-    if (!token) return;
-    
+    if (!token) {
+      set({ authChecked: true });
+      return;
+    }
+
     set({ isLoading: true, error: null });
     try {
       const response = await api.get('/api/auth/me');
-      set({ user: response.data, isLoading: false });
+      set({ user: response.data, isLoading: false, authChecked: true });
     } catch (err) {
       // Backend returned an error (e.g. 401 invalid token) — clear auth state
       localStorage.removeItem('token');
-      set({ user: null, token: null, isLoading: false, error: 'Session expired. Please log in again.' });
+      set({ user: null, token: null, isLoading: false, authChecked: true, error: 'Session expired. Please log in again.' });
     }
   },
 
