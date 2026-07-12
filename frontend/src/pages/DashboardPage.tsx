@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useUserStore } from '../stores/userStore';
 import { useProjectStore } from '../stores/projectStore';
 import { useNavigate } from 'react-router-dom';
-import { FileSpreadsheet, Plus, FileText, ClipboardList, Stethoscope, Users, Receipt, Briefcase } from 'lucide-react';
+import { FileSpreadsheet, FileText, ClipboardList, Stethoscope, Users, Receipt, Briefcase } from 'lucide-react';
 import api from '../services/api';
 
 const TEMPLATES = [
@@ -201,8 +201,7 @@ export const DashboardPage = () => {
                   // Force create a new project by calling a regular project create
                   // and appending a timestamp suffix to avoid name collision
                   const suffix = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-                  const res = await api.post('/api/projects', { name: `${conflict.projectName} — ${suffix}` });
-                  const projectId = res.data.id;
+                  await api.post('/api/projects', { name: `${conflict.projectName} — ${suffix}` });
                   // Then create the template sheet inside it
                   const sheetRes = await api.post('/api/projects/from-template', {
                     template_id: conflict.templateId,

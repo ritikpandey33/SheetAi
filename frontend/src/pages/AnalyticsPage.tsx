@@ -1,10 +1,18 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { Send, Plus, MessageSquare, Sparkles, Loader2, BarChart3, Paperclip, X, FileSpreadsheet, Upload } from 'lucide-react';
+import { Send, Plus, MessageSquare, Sparkles, Loader2, BarChart3, Paperclip, X, FileSpreadsheet, Upload, FileText, Image as ImageIcon, File } from 'lucide-react';
 import ReactECharts from 'echarts-for-react';
 import * as XLSX from 'xlsx';
 import api from '../services/api';
-import { initDuckDB, loadCSV, executeSQL, getSchema, hasUserData, isDuckDBReady } from '../services/duckdbService';
+import {
+  initDuckDB, loadCSV, executeSQL, getSchema, isDuckDBReady,
+  getScopedFileEntries, saveScopedFileEntries, migrateDraftFilesToSession,
+  isTableReferencedElsewhere, clearLegacyGlobalFileMeta,
+  makeTableName, dropTables,
+} from '../services/duckdbService';
+import { MarkdownMessage } from '../components/MarkdownMessage';
+import { streamAgentRequest } from '../services/analyticsStream';
 import { useAnalyticsStore } from '../stores/analyticsStore';
+import type { UploadedFileInfo } from '../stores/analyticsStore';
 import type { SchemaInfo } from '../services/duckdbService';
 
 // ── Types ──────────────────────────────────────────────────────────────────
@@ -15,9 +23,10 @@ interface ChatSession {
   created_at: string;
 }
 
-type MessageType = 'text' | 'chart' | 'status' | 'error' | 'table';
+type MessageType = 'text' | 'chart' | 'status' | 'error' | 'table' | 'queries';
 
 interface Message {
+  id?: string; // backend message id (used for "load earlier" pagination)
   role: 'user' | 'assistant' | 'status';
   type: MessageType;
   content?: string;
@@ -38,128 +47,17 @@ const DEFAULT_PROMPTS = [
   'Show a bar chart of totals',
 ];
 
-// ── Client-side chart generator from actual query results ──────────────────
-
-const COLORS = ['#6366f1', '#22c55e', '#f59e0b', '#3b82f6', '#ec4899', '#14b8a6', '#f97316', '#8b5cf6'];
-
-function generateChartFromData(
-  rows: Record<string, unknown>[],
-  userMessage: string,
-  aiTitle?: string,
-): object | null {
-  if (!rows.length) return null;
-
-  const cols = Object.keys(rows[0]);
-  if (cols.length < 2) return null;
-
-  // Identify numeric columns and label column
-  const numericCols = cols.filter(c => rows.every(r => r[c] == null || !isNaN(Number(r[c]))));
-  const labelCols = cols.filter(c => !numericCols.includes(c));
-
-  if (!numericCols.length) return null;
-
-  const labelCol = labelCols[0] || cols[0];
-  const valueCol = numericCols[0];
-  const title = aiTitle || `${valueCol} by ${labelCol}`;
-
-  // Filter out null/blank label rows
-  const cleanRows = rows.filter(r => r[labelCol] != null && String(r[labelCol]).trim() !== '' && String(r[labelCol]) !== '—');
-
-  if (!cleanRows.length) return null;
-
-  const labels = cleanRows.map(r => String(r[labelCol]));
-  const values = cleanRows.map(r => Number(r[valueCol] ?? 0));
-
-  const msgLower = userMessage.toLowerCase();
-  const isPie = msgLower.includes('pie') || msgLower.includes('donut') || msgLower.includes('doughnut');
-  const isHorizontal = msgLower.includes('horizontal');
-
-  const baseConfig = {
-    backgroundColor: 'transparent',
-    color: COLORS,
-    title: { text: title, left: 'center', textStyle: { fontSize: 14, fontWeight: 700, color: '#1e293b' } },
-    tooltip: {
-      trigger: isPie ? 'item' : 'axis',
-      formatter: isPie ? '{b}: <b>{c}</b> ({d}%)' : undefined,
-      backgroundColor: '#1e293b',
-      borderColor: '#334155',
-      textStyle: { color: '#f1f5f9', fontSize: 12 },
-    },
-    legend: isPie ? { orient: 'vertical', left: '2%', top: 'middle', textStyle: { fontSize: 11, color: '#475569' } } : undefined,
-    animation: true,
-    animationDuration: 600,
-    animationEasing: 'cubicOut' as const,
-  };
-
-  if (isPie) {
-    const pieData = cleanRows.map((r, i) => ({
-      name: String(r[labelCol] ?? ''),
-      value: Number(r[valueCol] ?? 0),
-      itemStyle: { color: COLORS[i % COLORS.length] },
-    }));
-    return {
-      ...baseConfig,
-      series: [{
-        type: 'pie',
-        radius: ['42%', '68%'],
-        center: ['62%', '52%'],
-        data: pieData,
-        label: { show: true, formatter: '{b}: {c}', fontSize: 11, color: '#334155' },
-        labelLine: { smooth: true },
-        emphasis: { scale: true, scaleSize: 8, itemStyle: { shadowBlur: 16, shadowColor: 'rgba(0,0,0,0.25)' } },
-      }],
-    };
-  }
-
-  if (isHorizontal) {
-    const maxLabelLen = Math.max(...labels.map(l => l.length));
-    return {
-      ...baseConfig,
-      grid: { left: maxLabelLen > 25 ? '28%' : '22%', right: '8%', top: '60px', bottom: '3%', containLabel: false },
-      xAxis: { type: 'value', splitLine: { lineStyle: { type: 'dashed', color: '#e2e8f0' } }, axisLabel: { color: '#64748b', fontSize: 11 } },
-      yAxis: { type: 'category', data: [...labels].reverse(), axisLabel: { fontSize: 11, color: '#475569', width: 150, overflow: 'truncate' as const } },
-      series: [{
-        type: 'bar', data: [...values].reverse(), name: valueCol, barMaxWidth: 32,
-        itemStyle: { color: '#6366f1', borderRadius: [0, 6, 6, 0] },
-        label: { show: true, position: 'right', fontSize: 11, color: '#334155', fontWeight: 600 },
-      }],
-    };
-  }
-
-  // Default: vertical bar with gradient
-  const needsRotation = labels.some(l => l.length > 10) || labels.length > 6;
-  return {
-    ...baseConfig,
-    grid: { left: '4%', right: '4%', top: '70px', bottom: needsRotation ? '80px' : '40px', containLabel: true },
-    xAxis: {
-      type: 'category', data: labels,
-      axisLabel: { rotate: needsRotation ? 40 : 0, fontSize: 11, color: '#475569', interval: 0, width: 120, overflow: 'truncate' as const },
-    },
-    yAxis: { type: 'value', splitLine: { lineStyle: { type: 'dashed', color: '#e2e8f0' } }, axisLabel: { color: '#64748b', fontSize: 11 } },
-    series: [{
-      type: 'bar', data: values, name: valueCol, barMaxWidth: 52,
-      itemStyle: {
-        borderRadius: [6, 6, 0, 0],
-        color: {
-          type: 'linear', x: 0, y: 0, x2: 0, y2: 1,
-          colorStops: [{ offset: 0, color: '#818cf8' }, { offset: 1, color: '#6366f1' }],
-        },
-      },
-      label: { show: values.length <= 12, position: 'top', fontSize: 11, color: '#334155', fontWeight: 600 },
-    }],
-  };
-}
-
-
 // ── Chart message component ────────────────────────────────────────────────
 
 const ChartMessage = ({ option, title }: { option: object; title: string }) => {
   const chartKey = React.useMemo(() => JSON.stringify(option), [option]);
 
-  // Validate: ensure series exists and has data
+  // Validate: ensure series has data OR a dataset is provided
   const opt = option as any;
-  const hasData = Array.isArray(opt.series) && opt.series.length > 0 &&
+  const hasSeriesData = Array.isArray(opt.series) && opt.series.length > 0 &&
     opt.series.some((s: any) => Array.isArray(s.data) && s.data.length > 0);
+  const hasDataset = !!opt.dataset;
+  const hasData = hasSeriesData || hasDataset;
 
   const mergedOption = {
     backgroundColor: 'transparent',
@@ -179,7 +77,11 @@ const ChartMessage = ({ option, title }: { option: object; title: string }) => {
           <span className="text-[12px] font-medium text-text-secondary">{title}</span>
         </div>
         <div className="p-4 text-[12px] text-text-muted italic">
-          Chart data was not populated by the AI. Check the query results table above.
+          <p className="mb-2">Chart data was not populated by the AI. Check the query results table above.</p>
+          <p className="font-semibold mt-3 mb-1">Debug - What the AI actually generated:</p>
+          <pre className="bg-gray-100 p-2 rounded text-[10px] overflow-auto max-h-40">
+            {JSON.stringify(opt, null, 2)}
+          </pre>
         </div>
       </div>
     );
@@ -261,53 +163,239 @@ const TableMessage = ({ data, sql }: { data: Record<string, unknown>[]; sql?: st
   );
 };
 
+// ── Attachment preview component (ChatGPT-style) ───────────────────────────
+
+interface AttachedFile {
+  file: File;
+  previewUrl?: string;
+}
+
+const AttachmentPreview = ({ 
+  attachments, 
+  onRemove, 
+  onSend 
+}: { 
+  attachments: AttachedFile[]; 
+  onRemove: (index: number) => void;
+  onSend: () => void;
+}) => {
+  return (
+    <div className="px-4 pt-2">
+      <div className="max-w-2xl mx-auto">
+        <div className="flex flex-wrap gap-2 items-center">
+          {attachments.map((att, i) => {
+            const ext = '.' + att.file.name.split('.').pop()?.toLowerCase();
+            const isImage = ['.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(ext);
+            const isPdf = ext === '.pdf';
+            const isSheet = ['.xlsx', '.xls', '.csv'].includes(ext);
+
+            return (
+              <div
+                key={i}
+                className="relative inline-flex items-center gap-2 px-3 py-1.5 bg-accent-green/10 border border-accent-green/20 rounded-full group"
+              >
+                {isImage && att.previewUrl ? (
+                  <img src={att.previewUrl} alt={att.file.name} className="w-6 h-6 rounded object-cover" />
+                ) : isPdf ? (
+                  <FileText size={14} className="text-accent-green" />
+                ) : isSheet ? (
+                  <FileSpreadsheet size={14} className="text-accent-green" />
+                ) : (
+                  <File size={14} className="text-accent-green" />
+                )}
+                <span className="text-[11px] font-medium text-text-primary max-w-[120px] truncate">
+                  {att.file.name}
+                </span>
+                <button
+                  onClick={(e) => { e.stopPropagation(); onRemove(i); }}
+                  className="ml-0.5 text-text-muted hover:text-red-500 transition-colors"
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            );
+          })}
+          {attachments.length > 0 && (
+            <button
+              onClick={onSend}
+              className="ml-2 px-3 py-1.5 bg-accent-green text-white rounded-lg text-[12px] font-medium hover:bg-accent-green/90 transition-colors"
+            >
+              Send with files
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
 // ── Main page ──────────────────────────────────────────────────────────────
 
 export const AnalyticsPage = () => {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [hasEarlier, setHasEarlier] = useState(false);
   const [input, setInput] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
-  const [streamingText, setStreamingText] = useState('');
+  const [streamingText, setStreamingText] = useState(''); // status line ("Querying: …")
+  const [liveText, setLiveText] = useState(''); // token-streamed answer in progress
   const bottomRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dropZoneRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);
 
-  // Analytics store
+  // ChatGPT-style attachments
+  const [attachments, setAttachments] = useState<AttachedFile[]>([]);
+
+  // Analytics store (schemas are read fresh via getState() where staleness matters)
   const {
-    uploadedFile, fileType, duckdbReady, tableSchema, allSheetsSchema,
+    uploadedFiles,
     suggestionChips, isFileLoading, fileError,
-    setUploadedFile, setFileType, setDuckDBReady, setDuckDBInitializing,
+    addUploadedFile, setUploadedFiles, setDuckDBReady, setDuckDBInitializing,
     setTableSchema, setSuggestionChips, setFileLoading, setFileError,
-    setAllSheetsSchema, clearFile,
+    mergeSheetSchemas, setAllSheetsSchema, clearFiles,
   } = useAnalyticsStore();
 
-  // Scroll to bottom on new message
+  // ── Restore persisted file context on mount ─────────────────────────────
+  // This returns the file metadata that should be sent to the AI as context
+  const getPersistedFileContext = useCallback((): string | null => {
+    try {
+      const raw = localStorage.getItem('analytics_file_context');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      // Validate it's a non-empty string
+      if (typeof parsed === 'string' && parsed.trim().length > 0) {
+        return parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const persistFileContext = useCallback((context: string): void => {
+    try {
+      localStorage.setItem('analytics_file_context', JSON.stringify(context));
+    } catch {
+      // localStorage may be unavailable
+    }
+  }, []);
+
+  const clearPersistedFileContext = useCallback((): void => {
+    try {
+      localStorage.removeItem('analytics_file_context');
+    } catch {
+      // localStorage may be unavailable
+    }
+  }, []);
+
+  // ── Per-session file context (prevents multi-session overwrites) ─────────
+  const persistSessionFileContext = useCallback((sessionId: string, context: string): void => {
+    try {
+      localStorage.setItem(`analytics_file_context_${sessionId}`, JSON.stringify(context));
+    } catch {}
+  }, []);
+
+  const getSessionFileContext = useCallback((sessionId: string): string | null => {
+    try {
+      const raw = localStorage.getItem(`analytics_file_context_${sessionId}`);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return typeof parsed === 'string' && parsed.trim().length > 0 ? parsed : null;
+    } catch { return null; }
+  }, []);
+
+  const clearSessionFileContext = useCallback((sessionId: string): void => {
+    try {
+      localStorage.removeItem(`analytics_file_context_${sessionId}`);
+    } catch {}
+  }, []);
+
+  // Rebuild the accumulated file context from the file registry and persist it.
+  // Single source of truth: the joined per-file contexts. This is what makes
+  // add/remove of individual files keep the AI context consistent.
+  // sessionId is EXPLICIT (not read from state) so callers switching sessions
+  // can never write into the previous conversation's context key.
+  const syncFileContext = useCallback((files: UploadedFileInfo[], sessionId: string | null): string => {
+    const joined = files
+      .map((f) => f.context)
+      .filter(Boolean)
+      .join('\n\n')
+      .slice(-30000); // cap: keep the most recent ~30k chars
+    if (joined) {
+      persistFileContext(joined);
+      if (sessionId) persistSessionFileContext(sessionId, joined);
+    } else {
+      clearPersistedFileContext();
+      if (sessionId) clearSessionFileContext(sessionId);
+    }
+    return joined;
+  }, [persistFileContext, persistSessionFileContext, clearPersistedFileContext, clearSessionFileContext]);
+
+  // ── Conversation-scoped file restore ─────────────────────────────────────
+  // Loads the file registry belonging to ONE conversation (or the draft scope
+  // for a new chat) and rebuilds store state from it. Tables live globally in
+  // OPFS (namespaced by filename); what's scoped is which ones this
+  // conversation can SEE. Race-guarded: rapid session switches can interleave
+  // async restores — only the latest call is allowed to apply.
+  const restoreTokenRef = useRef(0);
+  const restoreFilesForScope = useCallback(async (sessionId: string | null): Promise<UploadedFileInfo[]> => {
+    const token = ++restoreTokenRef.current;
+    try { await initDuckDB(); } catch { /* DuckDB unavailable — entries restore without schemas */ }
+
+    const entries = getScopedFileEntries(sessionId);
+    const files: UploadedFileInfo[] = [];
+    const schemas: Record<string, SchemaInfo> = {};
+
+    for (const entry of entries) {
+      const validTables: string[] = [];
+      for (const tName of entry.tableNames) {
+        try {
+          schemas[tName] = await getSchema(tName);
+          validTables.push(tName);
+        } catch { /* table missing from OPFS (e.g. different device) — skip */ }
+      }
+      files.push({
+        name: entry.fileName,
+        size: entry.fileSize,
+        kind: entry.fileType ?? 'sheet',
+        tableNames: validTables,
+        context: entry.context ?? '',
+      });
+    }
+
+    if (token !== restoreTokenRef.current) return files; // superseded by a newer switch
+
+    const lastWithTables = [...files].reverse().find((f) => f.tableNames.length > 0);
+    setUploadedFiles(files);
+    setAllSheetsSchema(schemas);
+    setTableSchema(lastWithTables ? schemas[lastWithTables.tableNames[0]] ?? null : null);
+    return files;
+  }, [setUploadedFiles, setAllSheetsSchema, setTableSchema]);
+
+  // Scroll to bottom on new message / streaming progress
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, streamingText]);
+  }, [messages, streamingText, liveText]);
 
-  // ── Initialize DuckDB on mount + check for persisted data ────────────────
+  // ── Initialize DuckDB on mount + restore persisted file state ─────────────
   useEffect(() => {
     const init = async () => {
       setDuckDBInitializing(true);
       try {
         await initDuckDB();
         setDuckDBReady(true);
-        // Check if user_data table persists from a previous session
-        const hasData = await hasUserData();
-        if (hasData) {
-          const schema = await getSchema();
-          setTableSchema(schema);
-          setUploadedFile({ name: 'Previously loaded data', size: 0, type: 'sheet' });
-          setFileType('sheet');
-        } else {
-          // DuckDB is fresh (page refresh) — clear any stale store state
-          clearFile();
-        }
+
+        // One-time cleanup of the pre-scoping GLOBAL file registry — files are
+        // now attached to conversations, so a global registry has no meaning.
+        clearLegacyGlobalFileMeta();
+
+        // Restore the DRAFT scope (uploads from a new chat that never sent a
+        // message). If a session auto-loads right after, loadSession's own
+        // restore supersedes this via the restore token.
+        await restoreFilesForScope(null);
       } catch (err) {
         console.error('[Analytics] DuckDB init failed:', err);
       } finally {
@@ -317,41 +405,212 @@ export const AnalyticsPage = () => {
     init();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Load session history on mount
+  // ── Load sessions + auto-restore latest session messages on mount ─────────
   useEffect(() => {
-    fetchSessions();
-  }, []);
+    const initSessions = async () => {
+      const data = await fetchSessions();
+      // Auto-select the most recent session and load its messages
+      if (data.length > 0 && !activeSessionId) {
+        loadSession(data[0]);
+      }
+    };
+    initSessions();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Auto-load the most recent session when sessions list populates
+  // (handles the case where fetchSessions resolves after the initial effect)
+  useEffect(() => {
+    if (sessions.length > 0 && !activeSessionId) {
+      loadSession(sessions[0]);
+    }
+  }, [sessions]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const fetchSessions = async () => {
     try {
       const res = await api.get('/api/analytics/sessions');
-      setSessions(res.data);
+      const data: ChatSession[] = res.data || [];
+      setSessions(data);
+      return data;
     } catch (err) {
       console.error('Failed to load sessions:', err);
+      return [];
     }
   };
 
-  const startNewChat = () => {
+  const startNewChat = async () => {
     setActiveSessionId(null);
     setMessages([]);
     setStreamingText('');
+    setLiveText('');
+    setAttachments([]);
+    setHasEarlier(false);
+    // A new chat sees ONLY its own (draft) uploads — never another
+    // conversation's files. Context follows the same scope.
+    const draftFiles = await restoreFilesForScope(null);
+    syncFileContext(draftFiles, null);
   };
 
-  const loadSession = (session: ChatSession) => {
+  // Convert backend chat messages into renderable frontend messages,
+  // rehydrating EVERY persisted artifact: text, charts, and executed queries.
+  const mapBackendMessages = (
+    backendMessages: Array<{ id: string; role: string; content: string; actions_json: any }>
+  ): Message[] => {
+    const frontendMessages: Message[] = [];
+    for (const m of backendMessages) {
+      if (m.role === 'user') {
+        frontendMessages.push({ id: m.id, role: 'user', type: 'text', content: m.content || '' });
+      } else if (m.role === 'assistant') {
+        const actions = m.actions_json;
+
+        // Compact summary of the SQL queries this turn ran (persisted server-side)
+        if (actions && Array.isArray(actions.queries) && actions.queries.length > 0) {
+          const parts = actions.queries.map((q: any) => {
+            const label = q.label || 'query';
+            return q.row_count != null ? `${label} (${q.row_count} rows)` : label;
+          });
+          frontendMessages.push({
+            id: m.id,
+            role: 'assistant',
+            type: 'queries',
+            content: `🔍 Ran ${actions.queries.length} quer${actions.queries.length === 1 ? 'y' : 'ies'}: ${parts.join(' · ')}`,
+          });
+        }
+
+        frontendMessages.push({ id: m.id, role: 'assistant', type: 'text', content: m.content || '' });
+
+        if (actions) {
+          // Current format: charts array
+          if (Array.isArray(actions.charts)) {
+            for (const c of actions.charts) {
+              if (c?.option) {
+                frontendMessages.push({
+                  id: m.id,
+                  role: 'assistant',
+                  type: 'chart',
+                  chartOption: c.option,
+                  chartTitle: c.title || 'Chart',
+                });
+              }
+            }
+          }
+          // Legacy format: array of action objects with .option
+          else if (Array.isArray(actions)) {
+            for (const action of actions) {
+              if (action.option) {
+                frontendMessages.push({
+                  id: m.id,
+                  role: 'assistant',
+                  type: 'chart',
+                  chartOption: action.option,
+                  chartTitle: action.title || 'Chart',
+                });
+              }
+            }
+          }
+          // Legacy format: single chart object
+          else if (actions.chart?.option) {
+            frontendMessages.push({
+              id: m.id,
+              role: 'assistant',
+              type: 'chart',
+              chartOption: actions.chart.option,
+              chartTitle: actions.chart?.title?.text || 'Chart',
+            });
+          }
+        }
+      }
+    }
+    return frontendMessages;
+  };
+
+  const loadSession = async (session: ChatSession) => {
     setActiveSessionId(session.id);
     setMessages([]);
     setStreamingText('');
+    setLiveText('');
+    setHasEarlier(false);
+
+    // Swap the visible file registry to THIS conversation's files (pills,
+    // schemas, and the schema_info the AI sees all derive from it).
+    restoreFilesForScope(session.id);
+
+    // Restore session-specific file context. When this session has none,
+    // CLEAR the global key — otherwise the previous conversation's context
+    // would leak into this one.
+    const sessionCtx = getSessionFileContext(session.id);
+    if (sessionCtx) {
+      persistFileContext(sessionCtx); // Update global key to match this session
+    } else {
+      clearPersistedFileContext();
+    }
+
+    // Fetch messages for this session from the backend
+    try {
+      const res = await api.get(`/api/chat/sessions/${session.id}/messages`, {
+        params: { limit: 100 },
+      });
+
+      // Server-side file context (survives cross-device / cleared localStorage).
+      // Local context wins when present — it may be fresher.
+      if (!sessionCtx && res.data.file_context) {
+        persistFileContext(res.data.file_context);
+        persistSessionFileContext(session.id, res.data.file_context);
+      }
+
+      setMessages(mapBackendMessages(res.data.messages || []));
+      setHasEarlier(res.data.has_earlier || false);
+    } catch (err) {
+      console.error('Failed to load session messages:', err);
+    }
   };
 
-  // ── File upload handler ──────────────────────────────────────────────────
-  const handleFileUpload = useCallback(async (file: File) => {
+  // Pagination: fetch messages older than the oldest currently displayed
+  const loadEarlier = async () => {
+    if (!activeSessionId) return;
+    const oldest = messages.find((m) => m.id);
+    if (!oldest?.id) return;
+    try {
+      const res = await api.get(`/api/chat/sessions/${activeSessionId}/messages`, {
+        params: { limit: 100, before_id: oldest.id },
+      });
+      const earlier = mapBackendMessages(res.data.messages || []);
+      setMessages((prev) => [...earlier, ...prev]);
+      setHasEarlier(res.data.has_earlier || false);
+    } catch (err) {
+      console.error('Failed to load earlier messages:', err);
+    }
+  };
+
+  // Register a processed file in the store + persistence layers (merge, never replace).
+  // Scoped to the OPEN conversation: activeSessionId, or the draft scope when a
+  // new chat hasn't created its session yet (migrated on first response).
+  // Reads fresh state via getState() — processUploadedFile runs in loops where
+  // closure state is stale.
+  const registerFile = useCallback((info: UploadedFileInfo) => {
+    addUploadedFile(info);
+    const scope = activeSessionId; // null → draft scope
+    const entries = getScopedFileEntries(scope).filter((e) => e.fileName !== info.name);
+    entries.push({
+      fileName: info.name,
+      fileSize: info.size,
+      fileType: info.kind,
+      tableNames: info.tableNames,
+      uploadedAt: new Date().toISOString(),
+      context: info.context,
+    });
+    saveScopedFileEntries(scope, entries);
+    syncFileContext(useAnalyticsStore.getState().uploadedFiles, scope);
+  }, [addUploadedFile, syncFileContext, activeSessionId]);
+
+  // ── File upload handler (ChatGPT-style: also stores persistent context) ──
+  const processUploadedFile = useCallback(async (file: File): Promise<{ summary: string }> => {
     const ext = '.' + file.name.split('.').pop()?.toLowerCase();
     const isSheet = SHEET_EXTENSIONS.includes(ext);
 
     setFileLoading(true);
     setFileError(null);
-    setUploadedFile({ name: file.name, size: file.size, type: file.type });
-    setFileType(isSheet ? 'sheet' : ext === '.pdf' ? 'pdf' : 'image');
+
+    let summary = '';
 
     if (isSheet) {
       try {
@@ -359,267 +618,445 @@ export const AnalyticsPage = () => {
         const buffer = await file.arrayBuffer();
         const workbook = XLSX.read(buffer, { type: 'array' });
 
-        // Load ALL sheets into DuckDB — each as its own table
+        // Load ALL sheets into DuckDB — each as its own table, namespaced by
+        // filename so two files with a "Sheet1" can't silently replace each other.
         if (!isDuckDBReady()) await initDuckDB();
 
         const sheetTableNames: string[] = [];
-        let firstSchema: Awaited<ReturnType<typeof loadCSV>> | null = null;
+        const newSchemas: Record<string, SchemaInfo> = {};
+        let firstSchema: SchemaInfo | null = null;
 
-        for (let i = 0; i < workbook.SheetNames.length; i++) {
-          const sheetName = workbook.SheetNames[i];
+        for (const sheetName of workbook.SheetNames) {
           const sheet = workbook.Sheets[sheetName];
           const csvString = XLSX.utils.sheet_to_csv(sheet);
-          const tableName = sheetName.toLowerCase().replace(/\s+/g, '_');
-          sheetTableNames.push(tableName);
+          if (!csvString.trim()) continue; // skip empty worksheets
+          const tableName = makeTableName(file.name, sheetName);
           const schema = await loadCSV(csvString, tableName);
-          if (i === 0) {
-            firstSchema = schema;
-            // Also load as user_data for backward compat
-            await loadCSV(csvString, 'user_data');
-          }
+          sheetTableNames.push(tableName);
+          newSchemas[tableName] = schema;
+          if (!firstSchema) firstSchema = schema;
         }
 
         if (firstSchema) {
-          const allSchemas: Record<string, SchemaInfo> = {};
-          for (let i = 0; i < workbook.SheetNames.length; i++) {
-            const tName = workbook.SheetNames[i].toLowerCase().replace(/\s+/g, '_');
-            // getSchema already ran during loadCSV — just do a lightweight query here
-            allSchemas[tName] = await getSchema(tName);
-          }
-          const augmented = { ...firstSchema, availableTables: sheetTableNames };
-          setTableSchema(augmented as any);
-          setAllSheetsSchema(allSchemas);
+          mergeSheetSchemas(newSchemas);
+          setTableSchema(firstSchema);
           setDuckDBReady(true);
+
+          // Per-file AI context (schema summary)
+          let contextText = `Uploaded spreadsheet: ${file.name}\n`;
+          for (const t of sheetTableNames) {
+            const s = newSchemas[t];
+            contextText += `Table "${t}": ${s.rowCount} rows, columns: ${s.columns.map(c => `${c.name} (${c.type})`).join(', ')}\n`;
+          }
+
+          registerFile({
+            name: file.name,
+            size: file.size,
+            kind: 'sheet',
+            tableNames: sheetTableNames,
+            context: contextText,
+          });
+
+          summary = `✓ Loaded "${file.name}" — tables: ${sheetTableNames.join(', ')}. First sheet: ${firstSchema.rowCount.toLocaleString()} rows × ${firstSchema.columns.length} cols`;
 
           // Generate dynamic suggestions
           try {
-            const res = await api.post('/api/analytics/suggestions', { schema_info: augmented });
+            const res = await api.post('/api/analytics/suggestions', {
+              schema_info: {
+                columns: firstSchema.columns,
+                rowCount: firstSchema.rowCount,
+                sampleRows: firstSchema.sampleRows,
+              },
+            });
             if (res.data.suggestions?.length > 0) setSuggestionChips(res.data.suggestions);
           } catch { /* keep default chips */ }
 
           setMessages(prev => [...prev, {
             role: 'status' as const,
             type: 'status' as const,
-            content: `✓ Loaded "${file.name}" — tables: ${sheetTableNames.join(', ')}. First sheet: ${firstSchema.rowCount.toLocaleString()} rows × ${firstSchema.columns.length} cols`,
+            content: summary,
           }]);
+        } else {
+          setFileError(`No data found in ${file.name}`);
+          summary = `No data found in ${file.name}`;
         }
       } catch (err: any) {
         setFileError(`Failed to parse file: ${err.message}`);
+        summary = `Failed to load ${file.name}: ${err.message}`;
+      }
+    } else {
+      // PDF or Image — extract server-side (LlamaParse / vision), then route the
+      // two lanes: detected tables → DuckDB (SQL-queryable), narrative → context.
+      try {
+        if (!isDuckDBReady()) await initDuckDB();
+
+        const formData = new FormData();
+        formData.append('files', file);
+        const res = await api.post('/api/analytics/extract', formData, {
+          headers: { 'Content-Type': 'multipart/form-data' },
+        });
+
+        const fileResult = res.data.files?.[0] || {};
+        const markdown: string = fileResult.markdown || '';
+        const tables: Array<{ name: string; csv: string; row_count: number }> =
+          fileResult.tables || [];
+
+        // Lane 1: tabular content → DuckDB tables, namespaced by filename
+        const tableNames: string[] = [];
+        const newSchemas: Record<string, SchemaInfo> = {};
+        for (const t of tables) {
+          try {
+            const tableName = makeTableName(file.name, t.name);
+            const schema = await loadCSV(t.csv, tableName);
+            tableNames.push(tableName);
+            newSchemas[tableName] = schema;
+          } catch (loadErr) {
+            console.warn(`[Analytics] Failed to load extracted table "${t.name}":`, loadErr);
+          }
+        }
+        if (tableNames.length > 0) {
+          mergeSheetSchemas(newSchemas);
+          setTableSchema(newSchemas[tableNames[0]]);
+        }
+        setDuckDBReady(true);
+
+        // Lane 2: narrative content → persistent AI context
+        const contextText = `Uploaded document: ${file.name}\nExtracted content:\n${markdown}`;
+
+        registerFile({
+          name: file.name,
+          size: file.size,
+          kind: ext === '.pdf' ? 'pdf' : 'image',
+          tableNames,
+          context: contextText,
+        });
+
+        summary = tableNames.length > 0
+          ? `📄 Loaded "${file.name}" — extracted ${tableNames.length} table(s): ${tableNames.join(', ')}`
+          : `📄 Loaded "${file.name}" — ready for questions`;
+
+        setMessages(prev => [...prev, {
+          role: 'status' as const,
+          type: 'status' as const,
+          content: summary,
+        }]);
+
+      } catch (err: any) {
+        const detail = err.response?.data?.detail || err.message || 'Unknown error';
+        setFileError(`Failed to process ${ext === '.pdf' ? 'PDF' : 'image'}: ${detail}`);
+        summary = `Failed to process ${file.name}`;
       }
     }
     setFileLoading(false);
-  }, [setFileLoading, setFileError, setUploadedFile, setFileType, setTableSchema, setDuckDBReady, setSuggestionChips]);
+    return { summary };
+  }, [setFileLoading, setFileError, setTableSchema, setDuckDBReady, setSuggestionChips, mergeSheetSchemas, registerFile]);
 
-  // Drag and drop handlers
-  const handleDragOver = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    setIsDragging(true);
+  // ChatGPT-style attachment handler (preview without immediately processing)
+  const handleAttachFiles = useCallback((files: FileList | File[]) => {
+    const newAttachments: AttachedFile[] = [];
+    for (const file of Array.from(files)) {
+      const ext = '.' + file.name.split('.').pop()?.toLowerCase();
+      const isImage = ['.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(ext);
+      // Create preview URL for images
+      const previewUrl = isImage ? URL.createObjectURL(file) : undefined;
+      newAttachments.push({ file, previewUrl });
+    }
+    setAttachments(prev => [...prev, ...newAttachments]);
   }, []);
-  const handleDragLeave = useCallback(() => setIsDragging(false), []);
-  const handleDrop = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    setIsDragging(false);
-    const file = e.dataTransfer.files[0];
-    if (file) handleFileUpload(file);
-  }, [handleFileUpload]);
 
-  const handleSend = useCallback(async () => {
-    if (!input.trim() || isStreaming) return;
+  const removeAttachment = useCallback((index: number) => {
+    setAttachments(prev => {
+      const updated = [...prev];
+      // Clean up preview URL if it exists
+      if (updated[index]?.previewUrl) {
+        URL.revokeObjectURL(updated[index].previewUrl!);
+      }
+      updated.splice(index, 1);
+      return updated;
+    });
+  }, []);
 
-    const userText = input.trim();
+  // Modified handleSend: processes attachments first, then sends message with file context
+  const handleSend = useCallback(async (attachmentInput?: string) => {
+    const messageText = attachmentInput || input.trim();
+    const hasAttachments = attachments.length > 0;
+    
+    if (!messageText && !hasAttachments) return;
+    if (isStreaming) return;
+
+    // Process all attachments first (upload files)
+    let fileContextSummary = '';
+    if (hasAttachments) {
+      setIsStreaming(true);
+      setStreamingText('Processing files...');
+      
+      for (const att of attachments) {
+        try {
+          const result = await processUploadedFile(att.file);
+          fileContextSummary += result.summary + '\n';
+        } catch (err) {
+          console.error('Failed to process attachment:', att.file.name, err);
+        }
+        // Clean up preview URLs
+        if (att.previewUrl) {
+          URL.revokeObjectURL(att.previewUrl);
+        }
+      }
+      setAttachments([]);
+    }
+
+    if (!messageText) {
+      setIsStreaming(false);
+      setStreamingText('');
+      return;
+    }
+
     setInput('');
     setIsStreaming(true);
     setStreamingText('');
 
-    // Add user message
-    setMessages(prev => [...prev, { role: 'user', type: 'text', content: userText }]);
+    // File context is sent via the dedicated `file_context` field in the API request.
+    // No need to embed it in the user message text — the backend handles injection.
+    const persistedContext = getPersistedFileContext();
+    const fileContext = persistedContext || fileContextSummary || undefined;
+
+    setMessages(prev => [...prev, { role: 'user', type: 'text', content: messageText }]);
 
     abortRef.current = new AbortController();
 
     try {
-      // ── DuckDB pipeline: uploaded file → AI SQL → local execution ──
-      if (fileType === 'sheet' && tableSchema) {
-        setMessages(prev => [...prev, {
-          role: 'status' as const, type: 'status' as const,
-          content: '🔍 Generating SQL query...',
-        }]);
+      // Read FRESH store state — attachments processed just above updated the
+      // store, and this closure's captured values predate that.
+      const freshState = useAnalyticsStore.getState();
+      const freshSchemas = freshState.allSheetsSchema;
+      const freshPrimary = freshState.tableSchema;
+      const hasTables = Object.keys(freshSchemas).length > 0;
 
-        const res = await api.post('/api/analytics/query', {
-          session_id: activeSessionId,
-          message: userText,
-          schema_info: {
-            ...tableSchema,
+      // Mode detection: 'file' if any DuckDB tables are loaded OR file context
+      // exists (e.g. PDF text restored from a previous session).
+      const mode = hasTables || fileContext ? 'file' : 'server';
+
+      // Build conversation history from previous messages for multi-turn AI context.
+      // This gives the AI memory of what was discussed before (like ChatGPT/Claude).
+      // Note: `messages` still has the OLD value here (before the setMessages above),
+      // which is correct — the current user message is sent via request.message.
+      const conversationHistory = messages
+        .filter(m => m.type === 'text' && (m.role === 'user' || m.role === 'assistant'))
+        .slice(-20) // Cap at last 20 messages to manage token budget
+        .map(m => ({ role: m.role, content: m.content || '' }));
+
+      // Dedicated agent history — tracks tool calls/results for the current message's AI loop.
+      const agentHistory: Array<Record<string, unknown>> = [];
+
+      const MAX_ITERATIONS = 10;
+      let localSessionId = activeSessionId;
+
+      for (let iteration = 0; iteration < MAX_ITERATIONS; iteration++) {
+        let schemaInfo = undefined;
+        if (mode === 'file' && hasTables && freshPrimary) {
+          schemaInfo = {
+            columns: freshPrimary.columns,
+            rowCount: freshPrimary.rowCount,
+            sampleRows: freshPrimary.sampleRows,
+            // Union of every loaded file's tables — the AI must see ALL of them
+            availableTables: Object.keys(freshSchemas),
             allSheetsSchema: Object.fromEntries(
-              Object.entries(allSheetsSchema).map(([k, v]) => [
-                k,
-                { columns: v.columns, rowCount: v.rowCount }
-              ])
+              Object.entries(freshSchemas).map(([k, v]) => [
+                k, { columns: v.columns, rowCount: v.rowCount },
+              ]),
             ),
-          },
-          history: messages
-            .filter(m => m.role === 'user' || (m.role === 'assistant' && m.type === 'text'))
-            .map(m => ({ role: m.role, content: m.content || '' })),
-        });
+          };
+        }
 
-        const { session_id, sql, explanation, chart } = res.data;
-        if (session_id && !activeSessionId) {
+        const payload = await streamAgentRequest(
+          {
+            session_id: localSessionId,
+            message: messageText,
+            mode,
+            schema_info: schemaInfo,
+            file_context: fileContext,
+            history: agentHistory,
+            conversation_history: conversationHistory,
+          },
+          {
+            signal: abortRef.current?.signal,
+            // Visible thinking: backend streams what it's doing right now
+            onStatus: (t) => { setLiveText(''); setStreamingText(t); },
+            // Token streaming: the final answer accumulates as it's generated
+            onDelta: (d) => { setStreamingText(''); setLiveText((prev) => prev + d); },
+          },
+        );
+        setLiveText(''); // round trip finished — payload supersedes the live view
+
+        const { session_id, text, tools, chart, done } = payload;
+
+        if (session_id && !localSessionId) {
+          localSessionId = session_id;
           setActiveSessionId(session_id);
           fetchSessions();
-        }
 
-        // Execute SQL locally in DuckDB — if table doesn't exist, prompt re-upload
-        let tableRows: Record<string, unknown>[] = [];
-        if (sql) {
-          setMessages(prev => {
-            const filtered = prev.filter(m => m.role !== 'status');
-            return [...filtered, { role: 'status' as const, type: 'status' as const, content: '⚡ Running query locally...' }];
-          });
-          try {
-            tableRows = await executeSQL(sql);
-          } catch (sqlErr: any) {
-            const errMsg = sqlErr.message || '';
-            const isTableMissing = errMsg.toLowerCase().includes('does not exist') || errMsg.toLowerCase().includes('table not found');
-            setMessages(prev => [
-              ...prev.filter(m => m.role !== 'status'),
-              {
-                role: 'assistant' as const,
-                type: 'error' as const,
-                content: isTableMissing
-                  ? 'The data was lost after a page refresh. Please re-upload your file using the 📎 button below.'
-                  : `SQL Error: ${errMsg}`,
-              },
-            ]);
-            setIsStreaming(false);
-            return;
+          // Files uploaded before the session existed live in the draft scope —
+          // attach them to this conversation now.
+          migrateDraftFilesToSession(session_id);
+
+          // Persist file context for this specific session
+          if (fileContext) {
+            persistSessionFileContext(session_id, typeof fileContext === 'string' ? fileContext : '');
           }
         }
 
-        // Build result messages
-        const newMsgs: Message[] = [];
-        if (explanation) {
-          newMsgs.push({ role: 'assistant', type: 'text', content: explanation });
-        }
-        if (tableRows.length > 0 && tableRows.length <= 500) {
-          newMsgs.push({ role: 'assistant', type: 'table', tableData: tableRows, tableSql: sql });
-        }
+        // Progress indicator
+        setStreamingText(
+          iteration === 0
+            ? 'Analyzing your data...'
+            : `Processing step ${iteration + 1}...`,
+        );
 
-        // Generate chart from ACTUAL data (not AI-hallucinated data)
-        const wantsChart = /chart|graph|bar|pie|plot|visual|distribut/i.test(userText);
-        const aiChartTitle = chart ? (chart as any).title?.text || 'Chart' : undefined;
-        if (wantsChart && tableRows.length >= 2) {
-          const clientChart = generateChartFromData(tableRows, userText, aiChartTitle);
-          if (clientChart) {
-            newMsgs.push({
-              role: 'assistant', type: 'chart',
-              chartOption: clientChart,
-              chartTitle: aiChartTitle || 'Chart',
-            });
-          }
-        } else if (chart) {
-          // Only use AI chart as fallback for 1-row aggregation results
-          newMsgs.push({
-            role: 'assistant', type: 'chart',
-            chartOption: chart, chartTitle: aiChartTitle || 'Chart',
-          });
-        }
-        setMessages(prev => [...prev.filter(m => m.role !== 'status'), ...newMsgs]);
+        if (done) {
+          // Agent is finished — show final answer + ALL charts
+          const newMsgs: Message[] = [];
+          if (text) newMsgs.push({ role: 'assistant', type: 'text', content: text });
 
-      } else {
-        // ── Existing SSE streaming pipeline (project-based queries) ──
-        const response = await fetch('/api/analytics/chat', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${localStorage.getItem('token')}`,
-          },
-          body: JSON.stringify({
-            session_id: activeSessionId,
-            message: userText,
-          }),
-          signal: abortRef.current.signal,
-        });
+          // Render every chart the AI generated
+          const allCharts: Array<{option?: object; title?: string}> = payload.charts?.length
+            ? payload.charts
+            : (chart && chart.option ? [chart] : []);
 
-        if (!response.body) throw new Error('No response body');
-
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let accumulatedText = '';
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          const chunk = decoder.decode(value, { stream: true });
-          const lines = chunk.split('\n');
-
-          for (const line of lines) {
-            if (!line.startsWith('data: ')) continue;
-            try {
-              const event = JSON.parse(line.slice(6));
-
-              if (event.type === 'session') {
-                setActiveSessionId(event.session_id);
-                fetchSessions();
-              }
-
-              if (event.type === 'status') {
-                setMessages(prev => {
-                  const withoutStatus = prev.filter(m => m.role !== 'status');
-                  return [...withoutStatus, { role: 'status', type: 'status', content: event.content }];
-                });
-              }
-
-              if (event.type === 'text') {
-                accumulatedText += event.content;
-                setStreamingText(accumulatedText);
-              }
-
-              if (event.type === 'chart') {
-                setMessages(prev => [
-                  ...prev.filter(m => m.role !== 'status'),
-                  { role: 'assistant', type: 'chart', chartOption: event.option, chartTitle: event.title },
-                ]);
-              }
-
-              if (event.type === 'done') {
-                if (accumulatedText) {
-                  setMessages(prev => [
-                    ...prev.filter(m => m.role !== 'status'),
-                    { role: 'assistant', type: 'text', content: accumulatedText },
-                  ]);
-                } else {
-                  setMessages(prev => prev.filter(m => m.role !== 'status'));
-                }
-                setStreamingText('');
-              }
-
-              if (event.type === 'error') {
-                setMessages(prev => [
-                  ...prev.filter(m => m.role !== 'status'),
-                  { role: 'assistant', type: 'error', content: `Error: ${event.content}` },
-                ]);
-                setStreamingText('');
-              }
-            } catch {
-              // Skip malformed lines
+          for (const c of allCharts) {
+            if (c?.option) {
+              newMsgs.push({
+                role: 'assistant',
+                type: 'chart',
+                chartOption: c.option,
+                chartTitle: (c as any).title || 'Chart',
+              });
             }
           }
+
+          setMessages(prev => [...prev.filter(m => m.role !== 'status'), ...newMsgs]);
+          setIsStreaming(false);
+          setStreamingText('');
+          return;
         }
+
+        // ── Charts on NON-final responses ───────────────────────────────────
+        // The model can call render_chart and execute_sql in the same batch.
+        // Previously these charts were silently dropped. Display them now and
+        // echo them into the agent history so (a) the model knows the chart
+        // already rendered and (b) the backend can persist them at done-time.
+        const midLoopCharts: Array<{ option?: object; title?: string }> = payload.charts || [];
+        if (midLoopCharts.length > 0) {
+          for (const c of midLoopCharts) {
+            if (!c?.option) continue;
+            setMessages(prev => [...prev, {
+              role: 'assistant',
+              type: 'chart',
+              chartOption: c.option,
+              chartTitle: c.title || 'Chart',
+            }]);
+            const chartCallId = `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            agentHistory.push({
+              role: 'assistant',
+              content: '',
+              tool_calls: [{
+                id: chartCallId,
+                type: 'function',
+                function: {
+                  name: 'render_chart',
+                  arguments: JSON.stringify({ echarts_option: c.option, chart_title: c.title || 'Chart' }),
+                },
+              }],
+            });
+            agentHistory.push({
+              role: 'tool',
+              tool_call_id: chartCallId,
+              content: JSON.stringify({ status: 'chart_rendered', chart_title: c.title || 'Chart' }),
+            });
+          }
+        }
+
+        // ── Execute client-side tools & feed results into agent history ────
+        if (tools && tools.length > 0) {
+          for (const tool of tools) {
+            if (tool.name === 'execute_sql') {
+              const { sql, label } = tool.params as { sql: string; label?: string };
+              const toolCallId = `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+              // Push assistant tool_call to agent history
+              agentHistory.push({
+                role: 'assistant',
+                content: '',
+                tool_calls: [{
+                  id: toolCallId,
+                  type: 'function',
+                  function: { name: 'execute_sql', arguments: JSON.stringify({ sql, label }) },
+                }],
+              });
+
+              try {
+                const sqlRows = await executeSQL(sql);
+
+                // Push tool result to agent history
+                agentHistory.push({
+                  role: 'tool',
+                  tool_call_id: toolCallId,
+                  content: JSON.stringify({ rows: sqlRows, row_count: sqlRows.length, status: 'success' }),
+                });
+
+                setStreamingText(
+                  `Ran query: ${label || 'SQL query'} (${sqlRows.length} rows)...`,
+                );
+              } catch (sqlErr: any) {
+                const errMsg = sqlErr.message || '';
+                const isTableMissing = errMsg.toLowerCase().includes('does not exist') ||
+                  errMsg.toLowerCase().includes('table not found');
+
+                // Push error to agent history so AI knows something went wrong
+                agentHistory.push({
+                  role: 'tool',
+                  tool_call_id: toolCallId,
+                  content: JSON.stringify({ error: errMsg, status: 'error' }),
+                });
+
+                if (isTableMissing) {
+                  // Graceful error: ask user to re-upload
+                  setMessages(prev => [...prev.filter(m => m.role !== 'status'), {
+                    role: 'assistant', type: 'error',
+                    content: '🔄 It looks like the data file needs to be reloaded. Please re-upload your file to continue.',
+                  }]);
+                  setIsStreaming(false);
+                  setStreamingText('');
+                  return;
+                }
+                // For non-fatal SQL errors, the AI will see the error in history and can retry
+                setStreamingText(`Query error, retrying...`);
+              }
+            }
+          }
+          continue;
+        }
+
+        // If partial text came back but not done, store it in history for context
+        if (text) {
+          agentHistory.push({ role: 'assistant', content: text });
+        }
+        break;
       }
+
+      setIsStreaming(false);
+      setStreamingText('');
     } catch (err: any) {
       if (err.name !== 'AbortError') {
         const detail = err.response?.data?.detail || err.message || 'Unknown error';
-        console.error('[Analytics] handleSend error:', err.response?.status, detail, err);
-        setMessages(prev => [
-          ...prev.filter(m => m.role !== 'status'),
-          { role: 'assistant', type: 'error', content: `Error: ${detail}` },
-        ]);
+        setMessages(prev => [...prev.filter(m => m.role !== 'status'), {
+          role: 'assistant', type: 'error', content: `Error: ${detail}`,
+        }]);
       }
-    } finally {
       setIsStreaming(false);
       setStreamingText('');
+      setLiveText('');
     }
-  }, [input, isStreaming, activeSessionId, fileType, tableSchema, messages]);
+  }, [input, isStreaming, activeSessionId, attachments, processUploadedFile, getPersistedFileContext, fetchSessions, persistSessionFileContext, messages]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -628,7 +1065,76 @@ export const AnalyticsPage = () => {
     }
   };
 
-  const isNewChat = messages.length === 0 && !streamingText;
+  // Remove ONE file from THIS conversation: drop its DuckDB tables only if no
+  // other conversation references them, remove it from this conversation's
+  // registry, rebuild schemas + context from the remaining files.
+  const handleRemoveFile = useCallback(async (fileName: string) => {
+    const current = useAnalyticsStore.getState();
+    const target = current.uploadedFiles.find((f) => f.name === fileName);
+    if (!target) return;
+
+    const droppable = target.tableNames.filter(
+      (t) => !isTableReferencedElsewhere(t, activeSessionId)
+    );
+    if (droppable.length > 0) {
+      try { await dropTables(droppable); } catch { /* best effort */ }
+    }
+
+    const remaining = current.uploadedFiles.filter((f) => f.name !== fileName);
+    const remainingSchemas = Object.fromEntries(
+      Object.entries(current.allSheetsSchema).filter(([k]) => !target.tableNames.includes(k))
+    );
+    setUploadedFiles(remaining);
+    setAllSheetsSchema(remainingSchemas);
+
+    const lastWithTables = [...remaining].reverse().find((f) => f.tableNames.length > 0);
+    setTableSchema(lastWithTables ? remainingSchemas[lastWithTables.tableNames[0]] ?? null : null);
+
+    saveScopedFileEntries(
+      activeSessionId,
+      getScopedFileEntries(activeSessionId).filter((e) => e.fileName !== fileName)
+    );
+    syncFileContext(remaining, activeSessionId);
+  }, [activeSessionId, setUploadedFiles, setAllSheetsSchema, setTableSchema, syncFileContext]);
+
+  const handleClearFile = useCallback(async () => {
+    const scopeTables = useAnalyticsStore.getState().uploadedFiles.flatMap((f) => f.tableNames);
+    const droppable = scopeTables.filter(
+      (t) => !isTableReferencedElsewhere(t, activeSessionId)
+    );
+    if (droppable.length > 0) {
+      try { await dropTables(droppable); } catch { /* best effort */ }
+    }
+    saveScopedFileEntries(activeSessionId, []);
+    clearFiles();
+    clearPersistedFileContext();
+    if (activeSessionId) clearSessionFileContext(activeSessionId);
+    setAttachments([]);
+  }, [clearFiles, clearPersistedFileContext, activeSessionId, clearSessionFileContext]);
+
+  // ── Drag & drop handlers ──────────────────────────────────────────────────
+  const handleDragOver = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(true);
+  }, []);
+
+  const handleDragLeave = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+  }, []);
+
+  const handleDrop = useCallback((e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+    if (e.dataTransfer.files?.length) {
+      handleAttachFiles(e.dataTransfer.files);
+    }
+  }, [handleAttachFiles]);
+
+  const isNewChat = messages.length === 0 && !streamingText && !liveText && attachments.length === 0;
 
   return (
     <div className="flex h-full w-full overflow-hidden font-sans">
@@ -682,27 +1188,50 @@ export const AnalyticsPage = () => {
             <div className="text-center">
               <Upload size={40} className="text-accent-green mx-auto mb-3" />
               <p className="text-[14px] font-semibold text-text-primary">Drop your file here</p>
-              <p className="text-[12px] text-text-muted">CSV, XLSX, XLS supported</p>
+              <p className="text-[12px] text-text-muted">CSV, XLSX, XLS, PDF, Images supported</p>
             </div>
           </div>
         )}
 
-        {/* File pill badge */}
-        {uploadedFile && (
+        {/* File pill badges — one per loaded file */}
+        {uploadedFiles.length > 0 && (
           <div className="px-4 pt-3 pb-0">
-            <div className="max-w-2xl mx-auto">
-              <div className="inline-flex items-center gap-2 px-3 py-1.5 bg-accent-green/10 border border-accent-green/20 rounded-full">
-                <FileSpreadsheet size={13} className="text-accent-green" />
-                <span className="text-[12px] font-medium text-text-primary">{uploadedFile.name}</span>
-                {tableSchema && (
-                  <span className="text-[11px] text-text-muted">
-                    {tableSchema.rowCount.toLocaleString()} rows × {tableSchema.columns.length} cols
-                  </span>
-                )}
-                <button onClick={clearFile} className="ml-1 text-text-muted hover:text-red-500 transition-colors">
-                  <X size={12} />
+            <div className="max-w-2xl mx-auto flex flex-wrap items-center gap-2">
+              {uploadedFiles.map((f) => (
+                <div
+                  key={f.name}
+                  className="inline-flex items-center gap-2 px-3 py-1.5 bg-accent-green/10 border border-accent-green/20 rounded-full"
+                >
+                  {f.kind === 'pdf' ? (
+                    <FileText size={13} className="text-accent-green" />
+                  ) : f.kind === 'image' ? (
+                    <ImageIcon size={13} className="text-accent-green" />
+                  ) : (
+                    <FileSpreadsheet size={13} className="text-accent-green" />
+                  )}
+                  <span className="text-[12px] font-medium text-text-primary">{f.name}</span>
+                  {f.tableNames.length > 0 && (
+                    <span className="text-[11px] text-text-muted">
+                      {f.tableNames.length} table{f.tableNames.length !== 1 ? 's' : ''}
+                    </span>
+                  )}
+                  <button
+                    onClick={() => handleRemoveFile(f.name)}
+                    className="ml-1 text-text-muted hover:text-red-500 transition-colors"
+                    title={`Remove ${f.name}`}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              ))}
+              {uploadedFiles.length > 1 && (
+                <button
+                  onClick={handleClearFile}
+                  className="text-[11px] text-text-muted hover:text-red-500 transition-colors underline"
+                >
+                  Clear all
                 </button>
-              </div>
+              )}
             </div>
           </div>
         )}
@@ -717,19 +1246,19 @@ export const AnalyticsPage = () => {
               </div>
               <h2 className="text-xl font-bold text-text-primary mb-2">Data Scientist Agent</h2>
               <p className="text-text-muted text-[13px] mb-5 leading-relaxed">
-                Upload a spreadsheet or ask about your existing projects.
-                I’ll generate SQL, run queries, and create charts instantly.
+                Upload a spreadsheet, PDF, or image — then chat with your data like ChatGPT.
+                I'll generate SQL, run queries, and create charts instantly.
               </p>
 
               {/* Upload zone */}
-              {!uploadedFile && (
+              {uploadedFiles.length === 0 && (
                 <button
                   onClick={() => fileInputRef.current?.click()}
                   className="w-full max-w-sm mb-6 p-6 border-2 border-dashed border-border rounded-xl hover:border-accent-green hover:bg-accent-green/5 transition-all group cursor-pointer"
                 >
                   <Upload size={28} className="text-text-muted group-hover:text-accent-green mx-auto mb-2 transition-colors" />
-                  <p className="text-[13px] font-medium text-text-primary">Upload a spreadsheet</p>
-                  <p className="text-[11px] text-text-muted mt-1">CSV, XLSX, XLS • or drag & drop</p>
+                  <p className="text-[13px] font-medium text-text-primary">Upload a file</p>
+                  <p className="text-[11px] text-text-muted mt-1">CSV, XLSX, XLS, PDF, Images • or drag & drop</p>
                 </button>
               )}
 
@@ -749,6 +1278,14 @@ export const AnalyticsPage = () => {
           ) : (
             /* Chat messages */
             <div className="max-w-2xl mx-auto space-y-5">
+              {hasEarlier && (
+                <button
+                  onClick={loadEarlier}
+                  className="block w-full py-1.5 text-[11px] text-text-muted hover:text-text-primary transition-colors"
+                >
+                  ↑ Load earlier messages
+                </button>
+              )}
               {messages.map((msg, i) => {
                 if (msg.role === 'status') {
                   return (
@@ -785,42 +1322,74 @@ export const AnalyticsPage = () => {
                   );
                 }
 
-                // Assistant text or error
+                // Compact summary of the SQL queries a restored turn ran
+                if (msg.type === 'queries') {
+                  return (
+                    <div key={i} className="flex justify-start">
+                      <div className="text-[11px] text-text-muted italic px-1">
+                        {msg.content}
+                      </div>
+                    </div>
+                  );
+                }
+
+                // Assistant text (rendered markdown) or error (plain text)
                 return (
                   <div key={i} className="flex justify-start">
-                    <div className={`max-w-[85%] rounded-2xl rounded-bl-sm px-4 py-3 text-[13px] leading-relaxed whitespace-pre-wrap ${
+                    <div className={`max-w-[85%] rounded-2xl rounded-bl-sm px-4 py-3 ${
                       msg.type === 'error'
-                        ? 'bg-red-50 border border-red-200 text-red-700'
-                        : 'bg-primary border border-border text-text-primary'
+                        ? 'bg-red-50 border border-red-200 text-red-700 text-[13px] leading-relaxed whitespace-pre-wrap'
+                        : 'bg-primary border border-border'
                     }`}>
-                      {msg.content}
+                      {msg.type === 'error'
+                        ? msg.content
+                        : <MarkdownMessage content={msg.content || ''} />}
                     </div>
                   </div>
                 );
               })}
 
-              {/* Live streaming text */}
-              {streamingText && (
+              {/* Token-streamed answer in progress (rendered as live markdown) */}
+              {liveText ? (
                 <div className="flex justify-start">
-                  <div className="max-w-[85%] bg-primary border border-border rounded-2xl rounded-bl-sm px-4 py-3 text-[13px] leading-relaxed text-text-primary whitespace-pre-wrap">
-                    {streamingText}
+                  <div className="max-w-[85%] bg-primary border border-border rounded-2xl rounded-bl-sm px-4 py-3">
+                    <MarkdownMessage content={liveText} />
                     <span className="inline-block w-1.5 h-3.5 bg-text-primary ml-0.5 animate-pulse rounded-sm" />
                   </div>
                 </div>
-              )}
+              ) : streamingText ? (
+                /* Visible thinking state: what the agent is doing right now */
+                <div className="flex justify-start">
+                  <div className="flex items-center gap-2 max-w-[85%] bg-primary border border-border rounded-2xl rounded-bl-sm px-4 py-2.5 text-[12px] text-text-muted italic">
+                    <Loader2 size={13} className="animate-spin flex-shrink-0" />
+                    {streamingText}
+                  </div>
+                </div>
+              ) : null}
 
               <div ref={bottomRef} />
             </div>
           )}
         </div>
 
+        {/* Attachment preview bar (ChatGPT-style) */}
+        <AttachmentPreview 
+          attachments={attachments} 
+          onRemove={removeAttachment}
+          onSend={() => handleSend(input)}
+        />
+
         {/* Hidden file input */}
         <input
           ref={fileInputRef}
           type="file"
           accept={ACCEPTED_FILE_TYPES}
+          multiple
           className="hidden"
-          onChange={e => { if (e.target.files?.[0]) handleFileUpload(e.target.files[0]); e.target.value = ''; }}
+          onChange={e => { 
+            if (e.target.files?.length) handleAttachFiles(e.target.files); 
+            e.target.value = ''; 
+          }}
         />
 
         {/* Input bar */}
@@ -840,7 +1409,7 @@ export const AnalyticsPage = () => {
               onClick={() => fileInputRef.current?.click()}
               disabled={isStreaming || isFileLoading}
               className="w-9 h-9 rounded-xl border border-border bg-primary text-text-muted flex items-center justify-center hover:bg-hover hover:text-text-primary disabled:opacity-30 transition-all flex-shrink-0"
-              title="Upload spreadsheet"
+              title="Attach files (spreadsheet, PDF, images)"
             >
               <Paperclip size={15} />
             </button>
@@ -849,29 +1418,21 @@ export const AnalyticsPage = () => {
                 value={input}
                 onChange={e => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder={uploadedFile ? 'Ask a question about your data...' : 'Ask anything about your data...'}
+                placeholder={uploadedFiles.length > 0 ? 'Ask a question about your data...' : 'Ask anything about your data or upload files...'}
                 rows={1}
-                disabled={isStreaming || isFileLoading}
-                className="flex-1 bg-transparent text-[13px] text-text-primary placeholder-text-muted resize-none outline-none max-h-32 leading-relaxed disabled:opacity-60"
-                style={{ minHeight: '24px' }}
+                className="flex-1 bg-transparent border-none outline-none resize-none text-[13px] text-text-primary placeholder:text-text-muted max-h-[120px] overflow-y-auto"
+                style={{ lineHeight: '1.5' }}
               />
+              <button
+                onClick={() => handleSend()}
+                disabled={(!input.trim() && attachments.length === 0) || isStreaming}
+                className="w-7 h-7 rounded-lg bg-text-primary text-white flex items-center justify-center hover:bg-text-secondary disabled:opacity-25 transition-all ml-2 flex-shrink-0"
+              >
+                {isStreaming ? <Loader2 size={12} className="animate-spin" /> : <Send size={12} />}
+              </button>
             </div>
-            <button
-              onClick={handleSend}
-              disabled={!input.trim() || isStreaming || isFileLoading}
-              className="w-9 h-9 rounded-xl bg-text-primary text-white flex items-center justify-center hover:opacity-80 disabled:opacity-30 transition-all flex-shrink-0"
-            >
-              {isStreaming
-                ? <Loader2 size={15} className="animate-spin" />
-                : <Send size={15} />
-              }
-            </button>
           </div>
-          <p className="text-center text-[11px] text-text-muted mt-2">
-            Analytics Agent · Powered by DuckDB + ECharts · Your data stays in your browser
-          </p>
         </div>
-
       </div>
     </div>
   );
