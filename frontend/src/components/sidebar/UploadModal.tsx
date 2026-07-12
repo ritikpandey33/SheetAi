@@ -1,6 +1,14 @@
 import React, { useState, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { X, UploadCloud, FileText, Loader2, File as FileIcon } from 'lucide-react';
 import api from '../../services/api';
+import { useProjectStore } from '../../stores/projectStore';
+import {
+  parseSpreadsheetFile,
+  isSpreadsheetFile,
+  spreadsheetFileType,
+  SpreadsheetImportError,
+} from '../../services/spreadsheetImport';
 
 interface UploadModalProps {
   isOpen: boolean;
@@ -13,6 +21,8 @@ export const UploadModal = ({ isOpen, onClose, projectId }: UploadModalProps) =>
   const [isUploading, setIsUploading] = useState(false);
   const [error, setError] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const fetchProjects = useProjectStore((s) => s.fetchProjects);
+  const navigate = useNavigate();
 
   if (!isOpen) return null;
 
@@ -25,27 +35,54 @@ export const UploadModal = ({ isOpen, onClose, projectId }: UploadModalProps) =>
 
   const handleUpload = async () => {
     if (!selectedFile || !projectId) return;
-    
+
     setIsUploading(true);
     setError('');
-    
+
     try {
+      if (isSpreadsheetFile(selectedFile.name)) {
+        // ── XLSX/XLS/CSV: parsed HERE in the browser (SheetJS), imported
+        // as an editable sheet instantly — no server parsing, no waiting.
+        const { snapshot } = await parseSpreadsheetFile(selectedFile);
+        const response = await api.post('/api/files/import-sheet', {
+          project_id: projectId,
+          filename: selectedFile.name,
+          file_type: spreadsheetFileType(selectedFile.name),
+          sheet_data: snapshot,
+        });
+        setSelectedFile(null);
+        await fetchProjects();
+        onClose();
+        navigate(`/projects/${response.data.project_id}/sheets/${response.data.sheet_id}`);
+        return;
+      }
+
+      // ── PDF: existing server-side parse + table-detection flow
       const formData = new FormData();
       formData.append('file', selectedFile);
       formData.append('project_id', projectId);
-      
+
       const response = await api.post('/api/files/upload', formData, {
         headers: {
           'Content-Type': 'multipart/form-data'
         }
       });
-      
+
       console.log("Upload success:", response.data);
-      // For now, close immediately. Later we can add a polling state.
+      setSelectedFile(null);
+      // Refresh the projects store so the new file appears in the sidebar
+      // immediately AND ProjectList's status-polling effect picks it up —
+      // without this the file (and the eventual "Tables Detected" modal)
+      // only shows after a manual page refresh.
+      await fetchProjects();
       onClose();
     } catch (err: any) {
       console.error("Upload error:", err);
-      setError(err.response?.data?.detail || 'Failed to upload file');
+      if (err instanceof SpreadsheetImportError) {
+        setError(err.message);
+      } else {
+        setError(err.response?.data?.detail || 'Failed to upload file');
+      }
     } finally {
       setIsUploading(false);
     }
@@ -59,7 +96,7 @@ export const UploadModal = ({ isOpen, onClose, projectId }: UploadModalProps) =>
         <div className="flex items-center justify-between px-4 py-3 border-b border-border bg-primary">
           <h2 className="text-[13px] font-medium text-text-primary flex items-center gap-2">
             <UploadCloud size={16} className="text-accent-green" />
-            Upload PDF to Project
+            Upload file to Project
           </h2>
           <button 
             onClick={!isUploading ? onClose : undefined}
@@ -103,20 +140,20 @@ export const UploadModal = ({ isOpen, onClose, projectId }: UploadModalProps) =>
                   <>
                     <FileText size={28} className="text-text-muted mb-2" />
                     <p className="text-[13px] font-medium text-text-primary">
-                      Click to select a PDF
+                      Click to select a file
                     </p>
                     <p className="text-[11px] text-text-muted mt-1">
-                      only .pdf files supported
+                      Excel / CSV import instantly · PDF tables are auto-detected
                     </p>
                   </>
                 )}
-                <input 
+                <input
                   ref={fileInputRef}
-                  type="file" 
-                  className="hidden" 
-                  accept=".pdf" 
+                  type="file"
+                  className="hidden"
+                  accept=".pdf,.xlsx,.xls,.csv"
                   onChange={handleFileSelect}
-                  disabled={isUploading} 
+                  disabled={isUploading}
                 />
               </div>
               
@@ -146,7 +183,9 @@ export const UploadModal = ({ isOpen, onClose, projectId }: UploadModalProps) =>
             className="flex items-center gap-2 px-3 py-1.5 text-[12.5px] font-medium bg-button-primary text-button-text hover:bg-button-hover rounded-[7px] transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           >
             {isUploading && <Loader2 size={14} className="animate-spin" />}
-            {isUploading ? 'Uploading & Parsing...' : 'Upload Document'}
+            {isUploading
+              ? (selectedFile && isSpreadsheetFile(selectedFile.name) ? 'Importing…' : 'Uploading & Parsing...')
+              : 'Upload Document'}
           </button>
         </div>
       </div>

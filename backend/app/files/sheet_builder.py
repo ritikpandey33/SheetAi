@@ -112,7 +112,38 @@ def _parse_markdown_tables_with_context(markdown_text: str) -> List[Dict[str, An
     return tables
 
 
+def extract_tables(markdown_text: str) -> List[Dict[str, Any]]:
+    """
+    Extract all tables from markdown with FULL rows (not the 3-row previews
+    that detect_tables() returns). Used by the analytics extract endpoint so
+    PDF/image tables can be loaded into DuckDB.
+
+    Returns: [{"name": "heading or None", "rows": [[cells], ...]}, ...]
+    """
+    return [t for t in _parse_markdown_tables_with_context(markdown_text) if t.get("rows")]
+
+
 # ── Snapshot Builders ────────────────────────────────────────────────────
+
+def _coerce_cell_value(value: str):
+    """Store numeric-looking cells as real numbers so sorting, formulas and
+    aggregates behave numerically (string "93" sorts lexicographically —
+    93, 88, 7... — which is how this bug was found).
+
+    Deliberately conservative: leading-zero values ("007", zip codes),
+    thousands separators, currency symbols, and anything else stays a string
+    untouched — misreading an ID as a number is worse than a text sort.
+    """
+    s = value.strip()
+    if not re.match(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?$", s):
+        return value
+    try:
+        num = float(s)
+    except ValueError:
+        return value
+    if num.is_integer() and "." not in s and abs(num) < 2**53:
+        return int(num)
+    return num
 
 def create_multi_sheet_snapshot(
     markdown_text: str,
@@ -151,7 +182,9 @@ def create_multi_sheet_snapshot(
             cell_data[str(r_idx)] = {}
             for c_idx, cell_value in enumerate(row):
                 if cell_value:
-                    cell_data[str(r_idx)][str(c_idx)] = {"v": cell_value}
+                    # Header row stays text; data cells get numeric coercion
+                    v = cell_value if r_idx == 0 else _coerce_cell_value(cell_value)
+                    cell_data[str(r_idx)][str(c_idx)] = {"v": v}
                 max_col = max(max_col, c_idx)
 
         sheets[sheet_id] = {

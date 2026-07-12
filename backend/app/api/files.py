@@ -153,6 +153,98 @@ class CreateSheetsRequest(BaseModel):
     selected_indices: List[int]
 
 
+# ── Client-side spreadsheet import (XLSX/XLS/CSV) ────────────────────────
+# The BROWSER parses the file with SheetJS and sends a ready-made Univer
+# snapshot — no server parsing, no background task, no LlamaParse cost.
+# Scales by design: the heavy work runs on each user's own machine.
+
+MAX_IMPORT_CELLS = 100_000  # whole-snapshot autosave makes huge sheets pathological
+
+class ImportSheetRequest(BaseModel):
+    project_id: str
+    filename: str
+    file_type: str  # xlsx | xls | csv
+    sheet_data: dict
+
+
+def _count_snapshot_cells(sheet_data: dict) -> int:
+    total = 0
+    sheets = sheet_data.get("sheets")
+    if isinstance(sheets, dict):
+        for s in sheets.values():
+            cd = s.get("cellData") if isinstance(s, dict) else None
+            if isinstance(cd, dict):
+                total += sum(len(r) for r in cd.values() if isinstance(r, dict))
+    return total
+
+
+@router.post("/import-sheet")
+async def import_sheet(
+    request: ImportSheetRequest,
+    current_user: User = Depends(get_current_user),
+):
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(
+            select(Project).where(
+                Project.id == request.project_id, Project.user_id == current_user.id
+            )
+        )
+        project = result.scalars().first()
+        if not project:
+            raise HTTPException(status_code=404, detail="Project not found")
+
+        if request.file_type not in ("xlsx", "xls", "csv"):
+            raise HTTPException(status_code=400, detail=f"Unsupported file type: {request.file_type}")
+
+        sheets = request.sheet_data.get("sheets")
+        order = request.sheet_data.get("sheetOrder")
+        if not isinstance(sheets, dict) or not sheets or not isinstance(order, list):
+            raise HTTPException(status_code=400, detail="Malformed sheet data")
+
+        # Never trust the client's cap — enforce server-side too
+        cells = _count_snapshot_cells(request.sheet_data)
+        if cells > MAX_IMPORT_CELLS:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Spreadsheet too large: {cells:,} cells (limit {MAX_IMPORT_CELLS:,}).",
+            )
+
+        new_file = File(
+            project_id=project.id,
+            user_id=current_user.id,
+            original_filename=request.filename,
+            file_type=request.file_type,
+            storage_url="client-import",  # parsed in the browser; no original stored
+            parse_status="done",
+        )
+        db.add(new_file)
+        await db.flush()
+
+        first_key = order[0] if order and order[0] in sheets else next(iter(sheets))
+        first_sheet = sheets[first_key] or {}
+        base_name = request.filename.rsplit(".", 1)[0] or request.filename
+        new_sheet = Sheet(
+            file_id=new_file.id,
+            project_id=project.id,
+            user_id=current_user.id,
+            name=base_name,
+            sheet_data=request.sheet_data,
+            row_count=first_sheet.get("rowCount", 100),
+            col_count=first_sheet.get("columnCount", 26),
+        )
+        db.add(new_sheet)
+        await db.commit()
+        await db.refresh(new_sheet)
+
+        return {
+            "file_id": str(new_file.id),
+            "sheet_id": str(new_sheet.id),
+            "project_id": str(project.id),
+            "sheet_count": len(sheets),
+            "cell_count": cells,
+        }
+
+
 @router.post("/{file_id}/create-sheets")
 async def create_sheets_from_selection(
     file_id: str,
@@ -206,6 +298,9 @@ async def create_sheets_from_selection(
 
         return {
             "sheet_id": str(new_sheet.id),
+            # project_id lets the frontend navigate straight to the new sheet
+            # instead of scanning a possibly-stale projects list for the file
+            "project_id": str(db_file.project_id),
             "message": f"Created workbook with {len(request.selected_indices)} sheet(s)",
             "sheet_count": len(request.selected_indices),
         }
