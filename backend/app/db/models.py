@@ -57,9 +57,26 @@ class Sheet(Base):
     project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id"))
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"))
     name = Column(String, nullable=True)
-    sheet_data = Column(JSONB, nullable=False) # entire Univer state
+    # Legacy whole-document blob. NULL for storage_mode="base_file" sheets —
+    # that path never builds a whole-workbook JSON (it is what made 100k-row
+    # imports die). Kept for existing "blob" sheets, which are untouched.
+    sheet_data = Column(JSONB, nullable=True) # entire Univer state (blob mode only)
     row_count = Column(Integer, nullable=True)
     col_count = Column(Integer, nullable=True)
+
+    # ── Base-file storage (the columnar truth model) ──────────────────────
+    # "blob"      = legacy: the whole Univer document lives in sheet_data.
+    # "base_file" = new: values live in a columnar Parquet base file keyed by
+    #               a stable __rowid; DuckDB reads it; Univer renders a window.
+    # Every read path branches on this, so both modes coexist and no existing
+    # sheet changes behavior.
+    storage_mode = Column(String, nullable=False, server_default="blob")
+    base_file_url = Column(String, nullable=True)   # opaque; see files/base_store.py
+    base_row_count = Column(Integer, nullable=True) # declared grid height for the renderer
+    # Ordered user columns: [{name, source_index}] — excludes __rowid. Lets the
+    # client declare headers/rowCount without opening the base file.
+    base_col_schema = Column(JSONB, nullable=True)
+
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -107,11 +124,45 @@ class SheetVersion(Base):
     sheet_id = Column(UUID(as_uuid=True), ForeignKey("sheets.id"), index=True)
     # Which AI message triggered this snapshot (the assistant message that followed)
     message_id = Column(UUID(as_uuid=True), ForeignKey("chat_messages.id"), nullable=True)
-    # Full Univer sheet_data JSON — the state BEFORE the action ran
+    # The state BEFORE the action ran. Either the full Univer sheet_data
+    # JSON (legacy rows + every ~10th checkpoint) or a delta payload marked
+    # {"__kind": "delta", ...} — see app/db/sheet_delta.py. Always read it
+    # through version_utils.materialize_version, never directly.
     sheet_data = Column(JSONB, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     message = relationship("ChatMessage", back_populates="version")
+
+class SheetDelta(Base):
+    """Append-only change log for base-file sheets — the writable half of the
+    truth model. The base Parquet is immutable; every edit is one delta appended
+    here, and truth = base + deltas replayed in `seq` order.
+
+    Undo is trivial and needs no stored "before" state: the base never changes,
+    so reverting = dropping the last delta(s) and replaying base + the rest.
+
+    `batch_id` groups deltas produced by ONE operation (and, later, one agentic
+    cleaning run) so undo reverts the whole operation as a unit while individual
+    steps stay inspectable.
+    """
+    __tablename__ = "sheet_deltas"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    sheet_id = Column(UUID(as_uuid=True), ForeignKey("sheets.id"), index=True, nullable=False)
+    # Per-sheet monotonic order. Defines the replay sequence.
+    seq = Column(Integer, nullable=False)
+    # Groups deltas from one operation; undo operates on a batch.
+    batch_id = Column(UUID(as_uuid=True), nullable=False)
+    op = Column(String, nullable=False)  # update | delete | insert
+    # Forward change only (base is immutable, so no "before" needed):
+    #   delete: {"rowids": [..]}
+    #   update: {"column": <raw base col>, "rowids": [..], "values": [..]}
+    #   insert: {"columns": [..], "rows": [[rowid, ..], ..]}
+    payload = Column(JSONB, nullable=False)
+    # Human-readable, shown to the user (e.g. "Set Priority = 'X' on 4,000 rows").
+    summary = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
 
 class Export(Base):
     __tablename__ = "exports"

@@ -9,6 +9,8 @@ import { SettingsPage } from './pages/SettingsPage';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { Layout } from './components/Layout';
 import UniverTest from './pages/UniverTest';
+import BenchPage from './pages/BenchPage';
+import WindowedBenchPage from './pages/WindowedBenchPage';
 import { useUserStore } from './stores/userStore';
 
 function App() {
@@ -24,6 +26,8 @@ function App() {
     <BrowserRouter>
       <Routes>
         <Route path="/test" element={<UniverTest />} />
+        <Route path="/bench" element={<BenchPage />} />
+        <Route path="/bench-windowed" element={<WindowedBenchPage />} />
         <Route path="/login" element={<LoginPage />} />
         <Route path="/register" element={<RegisterPage />} />
         

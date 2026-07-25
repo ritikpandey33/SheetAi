@@ -27,3 +27,7 @@ dist/
 # ── Runtime user uploads ─────────────────────────
 uploads/
 backend/uploads/
+
+# ── Large local test data / runtime base files ───
+*.csv
+backend/base_files/

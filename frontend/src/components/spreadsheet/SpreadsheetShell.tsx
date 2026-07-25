@@ -185,14 +185,18 @@ export const SpreadsheetShell = ({ sheetData, onUniverReady }: SpreadsheetShellP
           injector?.get(IUniverInstanceService) ?? null;
 
         if (instanceService) {
+          const t0 = performance.now();
           const existing = instanceService.getAllUnitsForType(
             UniverInstanceType.UNIVER_SHEET
           );
           existing.forEach((wb: any) =>
             instanceService.disposeUnit(wb.getUnitId())
           );
+          const t1 = performance.now();
           univer.createUnit(UniverInstanceType.UNIVER_SHEET, cleanData);
-          console.log('[Univer] ✓ Sheet hot-swapped (no reload)');
+          console.log(
+            `[Univer] ✓ Sheet hot-swapped (dispose ${(t1 - t0).toFixed(0)}ms, createUnit ${(performance.now() - t1).toFixed(0)}ms)`
+          );
         } else {
           // Fallback if injector is unavailable (should not happen in practice)
           console.warn('[Univer] IUniverInstanceService unavailable — skipping hot-swap');

@@ -14,6 +14,8 @@ from app.db.models import User, Project, File, Sheet
 
 from app.files.parsers import parse_pdf_to_markdown, parse_file_bytes_to_markdown
 from app.files.sheet_builder import detect_tables, create_multi_sheet_snapshot
+from app.files.ingest import ingest_csv_to_base, base_file_key
+from app.files.base_store import get_base_file_store
 
 router = APIRouter()
 
@@ -158,7 +160,7 @@ class CreateSheetsRequest(BaseModel):
 # snapshot — no server parsing, no background task, no LlamaParse cost.
 # Scales by design: the heavy work runs on each user's own machine.
 
-MAX_IMPORT_CELLS = 100_000  # whole-snapshot autosave makes huge sheets pathological
+MAX_IMPORT_CELLS = 10_000_000  # whole-snapshot autosave makes huge sheets pathological
 
 class ImportSheetRequest(BaseModel):
     project_id: str
@@ -243,6 +245,109 @@ async def import_sheet(
             "sheet_count": len(sheets),
             "cell_count": cells,
         }
+
+
+# ── Base-file import (Slice 1: the path that replaces the JSONB blob) ────
+# The browser sends the RAW file; the server streams it into DuckDB and out as
+# a Parquet base file with a stable __rowid. No whole-workbook JSON is ever
+# built — that inflation (12 MB CSV -> 39 MB JSON -> one INSERT) is what makes
+# large imports hang today.
+
+@router.post("/import-base")
+async def import_base(
+    file: UploadFile = FastAPIFile(...),
+    project_id: str = Form(...),
+    current_user: User = Depends(get_current_user),
+):
+    filename = file.filename or "upload.csv"
+    if not filename.lower().endswith(".csv"):
+        # Slice 1 is CSV-only by design; XLSX arrives via a converter step.
+        raise HTTPException(
+            status_code=400,
+            detail="Only .csv is supported by this importer right now.",
+        )
+
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(
+            select(Project).where(
+                Project.id == project_id, Project.user_id == current_user.id
+            )
+        )
+        project = result.scalars().first()
+        if not project:
+            raise HTTPException(status_code=404, detail="Project not found")
+
+        uploads_dir = "uploads"
+        os.makedirs(uploads_dir, exist_ok=True)
+        tmp_src = os.path.join(uploads_dir, f"{uuid.uuid4().hex}.csv")
+        tmp_parquet = os.path.join(uploads_dir, f"{uuid.uuid4().hex}.parquet")
+
+        try:
+            # Stream to disk — never hold the upload in memory.
+            with open(tmp_src, "wb") as buffer:
+                shutil.copyfileobj(file.file, buffer)
+
+            # CPU-bound and multi-second on large files: keep it off the event
+            # loop or it stalls every other request on this worker.
+            info = await asyncio.to_thread(
+                ingest_csv_to_base, tmp_src, tmp_parquet
+            )
+
+            sheet_id = uuid.uuid4()
+            base_url = await asyncio.to_thread(
+                get_base_file_store().put, tmp_parquet, base_file_key(sheet_id)
+            )
+
+            base_name = filename.rsplit(".", 1)[0] or filename
+            new_file = File(
+                project_id=project.id,
+                user_id=current_user.id,
+                original_filename=filename,
+                file_type="csv",
+                storage_url=base_url,
+                parse_status="done",
+            )
+            db.add(new_file)
+            await db.flush()
+
+            new_sheet = Sheet(
+                id=sheet_id,
+                file_id=new_file.id,
+                project_id=project.id,
+                user_id=current_user.id,
+                name=base_name,
+                sheet_data=None,           # base-file sheets carry no blob
+                storage_mode="base_file",
+                base_file_url=base_url,
+                base_row_count=info["row_count"],
+                base_col_schema=info["columns"],
+                row_count=info["row_count"],
+                col_count=len(info["columns"]),
+            )
+            db.add(new_sheet)
+            await db.commit()
+
+            return {
+                "file_id": str(new_file.id),
+                "sheet_id": str(sheet_id),
+                "project_id": str(project.id),
+                "row_count": info["row_count"],
+                "columns": [c["name"] for c in info["columns"]],
+                "ingest_ms": info["build_ms"],
+                "base_bytes": info["bytes"],
+            }
+        except HTTPException:
+            raise
+        except Exception as e:
+            print(f"[import-base] Failed for {filename}: {e}")
+            raise HTTPException(status_code=500, detail=f"Import failed: {e}")
+        finally:
+            for p in (tmp_src, tmp_parquet):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
 
 
 @router.post("/{file_id}/create-sheets")

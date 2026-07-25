@@ -9,3 +9,4 @@ pydantic-settings
 python-dotenv
 pyjwt
 email-validator
+duckdb

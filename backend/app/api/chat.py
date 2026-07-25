@@ -173,6 +173,7 @@ class ActionResult(BaseModel):
     action: str
     success: bool
     error: Optional[str] = None
+    detail: Optional[str] = None  # quantitative outcome, e.g. "112 row(s) deleted"
 
 
 class AttachResultsRequest(BaseModel):
@@ -208,7 +209,7 @@ async def attach_execution_results(
     for i, action in enumerate(actions):
         if isinstance(action, dict) and i < len(body.results):
             r = body.results[i]
-            action = {**action, "result": {"success": r.success, "error": r.error}}
+            action = {**action, "result": {"success": r.success, "error": r.error, "detail": r.detail}}
         updated.append(action)
 
     message.actions_json = updated

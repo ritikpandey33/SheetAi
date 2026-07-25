@@ -113,6 +113,10 @@ export interface SheetAIContext {
   // exports sometimes carry junk above the header (e.g. a lone revision
   // tag in A1) — assuming row 1 breaks both reads and actions.
   header_row: number;
+  // Ambient data-quality perception: columns whose values are inconsistently
+  // typed (real numbers mixed with text, or numbers stored as text). The AI
+  // is told to inspect these before sorting/filtering on them.
+  mixed_type_columns: string[];
 }
 
 const EMPTY_CONTEXT: SheetAIContext = {
@@ -122,7 +126,10 @@ const EMPTY_CONTEXT: SheetAIContext = {
   total_cols: 0,
   sheet_name: '',
   header_row: 1,
+  mixed_type_columns: [],
 };
+
+const NUMERIC_TEXT_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
 
 /**
  * Locate the header row: the EARLIEST of the first 5 rows that is "dense
@@ -242,12 +249,67 @@ export function getSheetContext(univer: Univer): SheetAIContext {
       }
     }
 
-    console.log('[univerAdapter] getSheetContext:', { headers, total_rows, header_row, sheet_name: sheetName });
-    return { headers, sample_rows, total_rows, total_cols, sheet_name: sheetName, header_row };
+    // Per-column type tally (same pass cost as the extent walk): flag columns
+    // that mix real numbers with text, or store numbers as text — the exact
+    // shape that silently breaks sorting and filtering.
+    const numTyped = new Array(lastHeaderCol + 1).fill(0);
+    const strNumeric = new Array(lastHeaderCol + 1).fill(0);
+    const strOther = new Array(lastHeaderCol + 1).fill(0);
+    for (const rk of Object.keys(cellData)) {
+      const r = parseInt(rk, 10);
+      if (isNaN(r) || r <= headerRowIdx) continue;
+      const row = cellData[rk];
+      for (const ck of Object.keys(row)) {
+        const c = parseInt(ck, 10);
+        if (isNaN(c) || c > lastHeaderCol) continue;
+        const v = row[ck]?.v;
+        if (v === null || v === undefined || String(v).trim() === '') continue;
+        if (typeof v === 'number') numTyped[c]++;
+        else if (NUMERIC_TEXT_RE.test(String(v).trim())) strNumeric[c]++;
+        else strOther[c]++;
+      }
+    }
+    const mixed_type_columns: string[] = [];
+    for (let c = 0; c <= lastHeaderCol; c++) {
+      const mixedTypes = numTyped[c] > 0 && strNumeric[c] + strOther[c] > 0;
+      const numbersAsText = numTyped[c] === 0 && strNumeric[c] > 0 && strNumeric[c] >= strOther[c];
+      if ((mixedTypes || numbersAsText) && headers[c]) mixed_type_columns.push(headers[c]);
+    }
+
+    console.log('[univerAdapter] getSheetContext:', { headers, total_rows, header_row, mixed_type_columns, sheet_name: sheetName });
+    return { headers, sample_rows, total_rows, total_cols, sheet_name: sheetName, header_row, mixed_type_columns };
   } catch (e) {
     console.error('[univerAdapter] Failed to get sheet context:', e);
     return { ...EMPTY_CONTEXT };
   }
+}
+
+// ── Per-action outcome detail ────────────────────────────────────────────
+// Actions run synchronously one at a time, so a module-level slot is safe.
+// The executor consumes this right after each executeAction call and the
+// detail ends up on the chip, in the chat, and in the model's history —
+// "✓ remove_duplicates" alone is not an honest report; "0 duplicates found"
+// is.
+let lastActionDetail: string | null = null;
+const setDetail = (msg: string) => { lastActionDetail = msg; };
+export function consumeLastActionDetail(): string | null {
+  const d = lastActionDetail;
+  lastActionDetail = null;
+  return d;
+}
+
+/** Group sorted row indices into contiguous runs, e.g. [2,3,4,9,10] →
+ *  [{start:2,count:3},{start:9,count:2}]. Bulk operations act per RUN so a
+ *  112-row delete is a handful of engine commands (and native-undo steps),
+ *  not 112 — per-cell/per-row loops froze the tab and shredded Ctrl+Z. */
+function groupContiguous(rows: number[]): { start: number; count: number }[] {
+  const runs: { start: number; count: number }[] = [];
+  for (const r of rows) {
+    const last = runs[runs.length - 1];
+    if (last && r === last.start + last.count) last.count++;
+    else runs.push({ start: r, count: 1 });
+  }
+  return runs;
 }
 
 /**
@@ -405,16 +467,18 @@ export function executeAction(
           console.error(`[univerAdapter] Column '${column}' not found`);
           return false;
         }
-        // Scan the FULL data extent bottom-up — blank cells in the condition
-        // column simply don't match (and is_empty now works correctly).
-        let deletedCount = 0;
-        for (let r = maxRow; r >= dataStart; r--) {
-          if (matchesCondition(getCellVal(r, colIdx), operator, value)) {
-            sheet.deleteRows(r, 1);
-            deletedCount++;
-          }
+        // Collect matches over the FULL extent, then delete CONTIGUOUS RUNS
+        // bottom-up — one deleteRows command per run instead of per row.
+        const matched: number[] = [];
+        for (let r = dataStart; r <= maxRow; r++) {
+          if (matchesCondition(getCellVal(r, colIdx), operator, value)) matched.push(r);
         }
-        console.log(`[univerAdapter] delete_rows_where: deleted ${deletedCount} rows`);
+        const runs = groupContiguous(matched);
+        for (let i = runs.length - 1; i >= 0; i--) {
+          sheet.deleteRows(runs[i].start, runs[i].count);
+        }
+        setDetail(`${matched.length} row(s) deleted`);
+        console.log(`[univerAdapter] delete_rows_where: deleted ${matched.length} rows in ${runs.length} range(s)`);
         return true;
       }
 
@@ -426,14 +490,17 @@ export function executeAction(
           console.error(`[univerAdapter] Column not found: cond='${column}' target='${target_column}'`);
           return false;
         }
-        let updatedCount = 0;
+        const matchedRows: number[] = [];
         for (let r = dataStart; r <= maxRow; r++) {
-          if (matchesCondition(getCellVal(r, condColIdx), operator, value)) {
-            sheet.getRange(r, targetColIdx)?.setValue(new_value);
-            updatedCount++;
-          }
+          if (matchesCondition(getCellVal(r, condColIdx), operator, value)) matchedRows.push(r);
         }
-        console.log(`[univerAdapter] set_cells_where: updated ${updatedCount} cells`);
+        // One setValues per contiguous run — never touches unmatched cells
+        for (const run of groupContiguous(matchedRows)) {
+          sheet.getRange(run.start, targetColIdx, run.count, 1)
+            ?.setValues(Array.from({ length: run.count }, () => [new_value]));
+        }
+        setDetail(`${matchedRows.length} cell(s) updated`);
+        console.log(`[univerAdapter] set_cells_where: updated ${matchedRows.length} cells`);
         return true;
       }
 
@@ -448,18 +515,20 @@ export function executeAction(
           console.warn('[univerAdapter] highlight_rows_where: setBackgroundColor not available in this Univer facade');
           return false;
         }
-        let highlightCount = 0;
+        const hlRows: number[] = [];
         for (let r = dataStart; r <= maxRow; r++) {
-          if (matchesCondition(getCellVal(r, colIdx3), op3, val3)) {
-            highlightCount++;
-            try {
-              for (let c = 0; c <= maxCol; c++) {
-                (sheet.getRange(r, c) as any)?.setBackgroundColor(params.color || '#FFEB3B');
-              }
-            } catch { /* per-cell failure — keep going */ }
-          }
+          if (matchesCondition(getCellVal(r, colIdx3), op3, val3)) hlRows.push(r);
         }
-        console.log(`[univerAdapter] highlight_rows_where: matched ${highlightCount} rows`);
+        // One full-width rectangle per contiguous run (was per-CELL — a
+        // 500-row × 20-col highlight used to be 10,000 commands)
+        for (const run of groupContiguous(hlRows)) {
+          try {
+            (sheet.getRange(run.start, 0, run.count, maxCol + 1) as any)
+              ?.setBackgroundColor(params.color || '#FFEB3B');
+          } catch { /* per-run failure — keep going */ }
+        }
+        setDetail(`${hlRows.length} row(s) highlighted`);
+        console.log(`[univerAdapter] highlight_rows_where: matched ${hlRows.length} rows`);
         return true;
       }
 
@@ -467,16 +536,18 @@ export function executeAction(
         const { column, operator: op4, value: val4 } = params;
         const colIdx4 = findColumnIndex(getCellVal, maxCol, column, headerRowIdx);
         if (colIdx4 === -1) return false;
-        let clearedCount = 0;
+        const clearRows: number[] = [];
         for (let r = dataStart; r <= maxRow; r++) {
-          if (matchesCondition(getCellVal(r, colIdx4), op4, val4)) {
-            for (let c = 0; c <= maxCol; c++) {
-              sheet.getRange(r, c)?.setValue('');
-            }
-            clearedCount++;
-          }
+          if (matchesCondition(getCellVal(r, colIdx4), op4, val4)) clearRows.push(r);
         }
-        console.log(`[univerAdapter] clear_rows_where: cleared ${clearedCount} rows`);
+        // One empty-grid setValues per contiguous run (was per-cell)
+        for (const run of groupContiguous(clearRows)) {
+          sheet.getRange(run.start, 0, run.count, maxCol + 1)?.setValues(
+            Array.from({ length: run.count }, () => Array(maxCol + 1).fill(''))
+          );
+        }
+        setDetail(`${clearRows.length} row(s) cleared`);
+        console.log(`[univerAdapter] clear_rows_where: cleared ${clearRows.length} rows`);
         return true;
       }
 
@@ -502,6 +573,7 @@ export function executeAction(
         for (const colIdx of sortedDesc) {
           sheet.deleteColumns(colIdx, 1);
         }
+        setDetail(`${sortedDesc.length} column(s) deleted`);
         console.log(`[univerAdapter] delete_columns_where: deleted ${sortedDesc.length} cols: ${header_names}`);
         return true;
       }
@@ -517,6 +589,7 @@ export function executeAction(
         }
         const toDelete = emptyColIndices.filter(c => c < lastHeaderCol);
         if (toDelete.length === 0) {
+          setDetail('no headerless columns found — nothing deleted');
           console.log('[univerAdapter] delete_empty_columns: no empty columns found');
           return true;
         }
@@ -525,6 +598,7 @@ export function executeAction(
         for (const colIdx of sorted) {
           sheet.deleteColumns(colIdx, 1);
         }
+        setDetail(`${sorted.length} headerless column(s) deleted`);
         console.log(`[univerAdapter] delete_empty_columns: deleted ${sorted.length} empty columns`);
         return true;
       }
@@ -548,24 +622,39 @@ export function executeAction(
           console.error('[univerAdapter] sort_range: FRange.sort unavailable (sort plugin missing?)');
           return false;
         }
-        // PDF-imported sheets store numbers as STRINGS, which Univer sorts
-        // lexicographically (93, 88, 7, 68…). Coerce numeric-looking cells
-        // in the sort column to real numbers first — conservative pattern:
-        // leading-zero IDs, currency, separators stay text.
+        // Legacy sheets can store numbers as STRINGS, which sort as text
+        // (93, 88, 7, 68…). Coerce the sort column in ONE batched setValues —
+        // per-cell writes at this point once meant ~6,000 sequential command
+        // dispatches on a real sheet, freezing the tab for minutes AND the
+        // cells still compared as text. A single range write sets value and
+        // type together. Conservative pattern: leading-zero IDs stay text.
         let coerced = 0;
+        let untaggedNumbers = 0;
+        const colValues: (string | number | boolean)[][] = [];
         for (let r = dataStart; r <= maxRow; r++) {
-          const raw = getCellVal(r, colIdx);
-          if (raw !== '' && /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(raw)) {
-            const num = Number(raw);
-            if (Number.isFinite(num) && String(num) === raw) {
-              sheet.getRange(r, colIdx)?.setValue(num);
+          const rawCell = snapCellData[String(r)]?.[String(colIdx)];
+          const v = rawCell?.v ?? rawCell?.f ?? '';
+          if (typeof v === 'string') {
+            const s = v.trim();
+            if (s !== '' && /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(s) && String(Number(s)) === s) {
+              colValues.push([Number(s)]);
               coerced++;
+              continue;
             }
+          } else if (typeof v === 'number' && rawCell?.t == null) {
+            // Numeric value but no type tag — Univer's sort would stringify
+            // it. Rewriting through setValues assigns the proper tag.
+            untaggedNumbers++;
           }
+          colValues.push([v]);
+        }
+        if (coerced > 0 || untaggedNumbers > 0) {
+          sheet.getRange(dataStart, colIdx, colValues.length, 1)?.setValues(colValues);
         }
         // FRange.sort column index is relative to the range's first column (0 here)
         (dataRange as any).sort({ column: colIdx, ascending: order !== 'desc' });
-        console.log(`[univerAdapter] sort_range: sorted by '${column}' ${order === 'desc' ? 'desc' : 'asc'} (${coerced} cells coerced to numbers)`);
+        setDetail(`${maxRow - headerRowIdx} row(s) sorted by ${column} ${order === 'desc' ? 'descending' : 'ascending'}`);
+        console.log(`[univerAdapter] sort_range: sorted by '${column}' ${order === 'desc' ? 'desc' : 'asc'} (${coerced} cells coerced in one batch)`);
         return true;
       }
 
@@ -593,9 +682,15 @@ export function executeAction(
           if (seen.has(key)) dupRows.push(r);
           else seen.add(key);
         }
-        for (let i = dupRows.length - 1; i >= 0; i--) {
-          sheet.deleteRows(dupRows[i], 1);
+        const dupRuns = groupContiguous(dupRows);
+        for (let i = dupRuns.length - 1; i >= 0; i--) {
+          sheet.deleteRows(dupRuns[i].start, dupRuns[i].count);
         }
+        setDetail(
+          dupRows.length === 0
+            ? 'no duplicate rows found — nothing removed'
+            : `${dupRows.length} duplicate row(s) removed`
+        );
         console.log(`[univerAdapter] remove_duplicates: removed ${dupRows.length} duplicate rows`);
         return true;
       }
@@ -672,6 +767,7 @@ export function executeAction(
         });
 
         sheet.getRange(nextRow, 0, numRows, numCols)?.setValues(paddedRows);
+        setDetail(`${numRows} row(s) added starting at sheet row ${nextRow + 1}`);
         console.log(`[univerAdapter] append_rows: wrote ${numRows} rows starting at row ${nextRow}`);
         return true;
       }

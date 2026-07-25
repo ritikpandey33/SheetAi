@@ -1,5 +1,12 @@
+import logging
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+
+# uvicorn only configures its own loggers; without this, every app-level
+# logger.info (version storage decisions, restore timings) goes nowhere.
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 
 from app.api.auth import router as auth_router
 from app.api.projects import router as projects_router
@@ -21,6 +28,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# A 6k-row sheet is ~4MB as JSON but ~400KB gzipped — without this, every
+# sheet load/undo-refresh ships the uncompressed 4MB. Level 6: good ratio,
+# ~100ms on a 4MB body. (Order note: added last = runs first on responses.)
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
 
 app.include_router(auth_router, prefix="/api/auth", tags=["Auth"])
 app.include_router(projects_router, prefix="/api/projects", tags=["Projects"])

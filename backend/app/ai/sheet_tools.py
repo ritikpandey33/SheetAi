@@ -1,22 +1,51 @@
 """
-Server-side data tools for the Sheet AI assistant: read_range and aggregate.
+Sheet-document access + the single deterministic full-data scan.
 
-These are resolved in ai.py against the sheet's persisted sheet_data (the
-frontend flushes pending autosaves before each chat message, so the DB copy
-is current). This closes the read half of the feedback loop WITHOUT a
-frontend round-trip: the model plans → tool runs here → model answers from
-real data. The 5 sample rows in the prompt remain a type hint only.
+The read PATH is now generated SQL (see `projection.py`); this module holds the
+document reader and ONE scan whose result feeds all three consumers D7
+identified for column profiles:
 
-sheet_data comes in two shapes (same duality buildCleanData handles on the
+  1. **Prompt text** — most read questions answer straight from it, zero tool
+     rounds (~700 tokens vs a 3-4 s round trip).
+  2. **The DuckDB type schema** — `TRY_CAST` targets are chosen from the
+     measured numeric ratio. Without this, `SUM(qty)` hard-errors because 3
+     dirty cells out of 5,888 poison the column (architecture.md §4).
+  3. **The SQL name map** — sanitized, collision-free identifiers, so the model
+     can write SQL against headers like `Sub.Component.Name` and the duplicate
+     pair `Locationdescription` / `LocationDescription`.
+
+REMOVED 2026-07-19: `read_range`, `aggregate`, `count_rows_where`,
+`list_empty_columns`, `inspect_column`. They were a fixed vocabulary over an
+unbounded question space (decisions.md D1); `inspect_column` and `aggregate`
+also recomputed, verbatim, statistics the profile had already put in the
+prompt. `run_sql` replaces all five.
+
+sheet_data comes in two shapes (the same duality buildCleanData handles on the
 frontend): the PDF parser writes {"sheets": {<id>: {...}}, "sheetOrder": [...]}
 and templates write {"sheets": [ {...} ]}. Both are normalized here.
 """
 import re
 from typing import Any, Optional
 
-# Hard caps so a tool result can never blow up the prompt
-MAX_CELLS = 600
-MAX_CHARS = 8000
+# A column is typed numeric in the DuckDB projection when at least this share
+# of its non-empty values parse as numbers. The maritime file's Qty column is
+# 5,962/5,965 numeric — 3 dirty cells must not force the whole column to text.
+NUMERIC_RATIO = 0.90
+
+# Distinct-value tracking cap. Beyond this a column is reported as "200+" and
+# top-N only; the profile must never grow with row count.
+MAX_DISTINCT = 200
+
+# Characters stripped before a value is treated as a number. This list is the
+# SINGLE SOURCE OF TRUTH — projection.py generates the matching SQL replace()
+# chain from it, so "is this numeric?" and "can TRY_CAST do it?" can never
+# disagree. A mismatch would type a column DOUBLE and then NULL every value.
+NUMERIC_STRIP = (",", "$", "%")
+
+# Leading-zero values are IDs, not numbers ("007" must not become 7). A column
+# containing any of these stays text no matter how well it parses — the scar
+# that says coerce conservatively.
+_LEADING_ZERO = re.compile(r"^0\d")
 
 
 # ── sheet_data normalization ─────────────────────────────────────────────────
@@ -131,142 +160,208 @@ def detect_header_row(cell_data: dict) -> int:
     return next((i for i, c in enumerate(counts) if c >= threshold), 0)
 
 
-# ── A1-notation parsing ──────────────────────────────────────────────────────
-
-def _col_to_index(col: str) -> int:
-    result = 0
-    for ch in col.upper():
-        result = result * 26 + (ord(ch) - 64)
-    return result - 1
+def col_letter(index: int) -> str:
+    """0-based column index → spreadsheet letter (0 → A, 26 → AA)."""
+    if index < 26:
+        return chr(65 + index)
+    return chr(64 + index // 26) + chr(65 + index % 26)
 
 
-def _parse_cell(ref: str) -> tuple[int, int]:
-    m = re.match(r"^([A-Za-z]+)(\d+)$", ref.strip())
-    if not m:
-        raise ValueError(f"Invalid cell reference: {ref!r}")
-    return int(m.group(2)) - 1, _col_to_index(m.group(1))
+# ── Numbers & identifiers ────────────────────────────────────────────────────
+
+def parse_number(raw: str) -> Optional[float]:
+    """Parse a cell string as a number using exactly the normalization the SQL
+    projection applies. Returns None when it is not numeric."""
+    cleaned = raw
+    for ch in NUMERIC_STRIP:
+        cleaned = cleaned.replace(ch, "")
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
 
 
-def _find_column(cell_data: dict, max_col: int, column: str, header_row: int) -> int:
-    """Header-name → column index (case-insensitive); also accepts a letter."""
-    target = column.strip().lower()
-    for c in range(0, max_col + 1):
-        if _cell_value(cell_data, header_row, c).lower() == target:
-            return c
-    if re.match(r"^[A-Za-z]{1,3}$", column.strip()):
-        return _col_to_index(column.strip())
-    return -1
+def sanitize_name(header: str, taken: set[str], index: int) -> str:
+    """Header → a safe, unique SQL identifier.
+
+    Deterministic: the same headers in the same order always produce the same
+    names, so cached SQL stays valid across rebuilds. Collisions get a numeric
+    suffix — the real file carries `Locationdescription` and
+    `LocationDescription`, which sanitize identically and MUST stay distinct.
+    """
+    name = re.sub(r"[^0-9a-zA-Z]+", "_", header.strip().lower()).strip("_")
+    if not name:
+        name = f"col_{col_letter(index).lower()}"
+    if name[0].isdigit():
+        name = f"c_{name}"
+    if name not in taken:
+        return name
+    n = 2
+    while f"{name}_{n}" in taken:
+        n += 1
+    return f"{name}_{n}"
 
 
-# ── Tools ────────────────────────────────────────────────────────────────────
+# ── The one scan ─────────────────────────────────────────────────────────────
 
-def read_range(sheet_data: Any, params: dict, sheet_name: Optional[str] = None) -> str:
-    """Read cell values for an A1-style range (e.g. "A1:C50") or a whole
-    column by header name ({"column": "Amount"}). Returns compact text,
-    hard-capped so huge ranges can't flood the prompt."""
+def profile_columns(
+    sheet_data: Any, sheet_name: Optional[str] = None, top_n: int = 5
+) -> tuple[list[dict], dict]:
+    """Full-data scan → structured per-column profile + table metadata.
+
+    ONE pass over the sheet serves the prompt, the DuckDB schema and the name
+    map. Cost is measured at ~155-163 ms on 96,868 cells, and it grows with
+    COLUMN count, not row count.
+
+    Returns (columns, meta) where each column dict carries:
+        index, header, sql_name, sql_type, numeric, text, empty,
+        distinct (int) / distinct_capped (bool), top (ranked pairs),
+        dirty (named minority values), min/max/sum for numeric columns.
+    """
     cell_data, resolved = get_active_sheet_cells(sheet_data, sheet_name)
+    meta = {"sheet_name": resolved, "header_row": 0, "data_rows": 0}
     if not cell_data:
-        return "The sheet is empty — no data to read."
+        return [], meta
+
     max_row, max_col = get_extent(cell_data)
-
-    range_str = str(params.get("range", "") or "").strip()
-    column = str(params.get("column", "") or "").strip()
-
-    if range_str:
-        parts = range_str.split(":")
-        try:
-            r1, c1 = _parse_cell(parts[0])
-            r2, c2 = _parse_cell(parts[1]) if len(parts) > 1 else (r1, c1)
-        except ValueError as e:
-            return f"read_range error: {e}"
-        r1, r2 = min(r1, r2), min(max(r1, r2), max_row)
-        c1, c2 = min(c1, c2), min(max(c1, c2), max_col)
-    elif column:
-        header_row = detect_header_row(cell_data)
-        col_idx = _find_column(cell_data, max_col, column, header_row)
-        if col_idx == -1:
-            return f"read_range error: no column named {column!r} (checked the header row)."
-        r1, r2, c1, c2 = header_row, max_row, col_idx, col_idx
-    else:
-        return "read_range error: provide either 'range' (e.g. \"A1:C50\") or 'column' (a header name)."
-
-    if r2 < r1 or c2 < c1:
-        return "read_range: the requested range is outside the sheet's data."
-
-    lines: list[str] = []
-    cells_used = 0
-    truncated = False
-    for r in range(r1, r2 + 1):
-        if cells_used >= MAX_CELLS or sum(len(x) for x in lines) > MAX_CHARS:
-            truncated = True
-            break
-        row_vals = []
-        for c in range(c1, c2 + 1):
-            row_vals.append(_cell_value(cell_data, r, c))
-            cells_used += 1
-        lines.append(f"Row {r + 1}: " + " | ".join(row_vals))
-
-    header = f"Data from sheet '{resolved}' (rows {r1 + 1}-{r2 + 1}):"
-    if truncated:
-        header += f" [TRUNCATED at {MAX_CELLS} cells — use 'aggregate' for totals/stats over full columns]"
-    return header + "\n" + "\n".join(lines)
-
-
-def aggregate(sheet_data: Any, params: dict, sheet_name: Optional[str] = None) -> str:
-    """Exact aggregate over a FULL column, computed here in Python — the
-    model never needs the raw numbers, so this works identically for 50 or
-    50,000 rows. Operations: sum, avg, min, max, count, count_empty."""
-    cell_data, resolved = get_active_sheet_cells(sheet_data, sheet_name)
-    if not cell_data:
-        return "The sheet is empty — nothing to aggregate."
-    max_row, max_col = get_extent(cell_data)
-
-    column = str(params.get("column", "") or "").strip()
-    operation = str(params.get("operation", "sum") or "sum").strip().lower()
-    if not column:
-        return "aggregate error: 'column' (a header name) is required."
     header_row = detect_header_row(cell_data)
-    col_idx = _find_column(cell_data, max_col, column, header_row)
-    if col_idx == -1:
-        headers = [_cell_value(cell_data, header_row, c) for c in range(0, max_col + 1)]
-        return f"aggregate error: no column named {column!r}. Available: {', '.join(h for h in headers if h)}"
+    meta["header_row"] = header_row
+    if max_row <= header_row:
+        return [], meta
+    meta["data_rows"] = max_row - header_row
 
-    numbers: list[float] = []
-    non_numeric = 0
-    empty = 0
-    total_rows = 0
-    for r in range(header_row + 1, max_row + 1):
-        raw = _cell_value(cell_data, r, col_idx)
-        total_rows += 1
-        if raw == "":
-            empty += 1
+    columns: list[dict] = []
+    taken: set[str] = set()
+
+    for c in range(0, max_col + 1):
+        header = _cell_value(cell_data, header_row, c)
+        if not header:
             continue
-        try:
-            numbers.append(float(raw.replace(",", "").replace("$", "").replace("%", "")))
-        except ValueError:
-            non_numeric += 1
 
-    if operation == "count":
-        result = f"count of non-empty values = {total_rows - empty}"
-    elif operation == "count_empty":
-        result = f"count of empty cells = {empty}"
-    elif not numbers:
-        return (
-            f"aggregate: column '{column}' has no numeric values "
-            f"({total_rows - empty} non-empty cells, all non-numeric)."
+        numeric = text = empty = 0
+        nums: list[float] = []
+        counts: dict[str, int] = {}
+        non_numeric: dict[str, int] = {}
+        has_leading_zero = False
+
+        for r in range(header_row + 1, max_row + 1):
+            raw = _cell_value(cell_data, r, c)
+            if raw == "":
+                empty += 1
+                continue
+            if len(counts) < MAX_DISTINCT:
+                counts[raw] = counts.get(raw, 0) + 1
+            value = parse_number(raw)
+            if value is None:
+                text += 1
+                # Defect #4: NAME the minority values, don't just count them.
+                # "3 non-numeric: '1 1'x3" tells the user WHICH cells are dirty.
+                if len(non_numeric) < 5:
+                    non_numeric[raw] = non_numeric.get(raw, 0) + 1
+            else:
+                numeric += 1
+                nums.append(value)
+                if _LEADING_ZERO.match(raw):
+                    has_leading_zero = True
+
+        total = numeric + text
+        sql_name = sanitize_name(header, taken, c)
+        taken.add(sql_name)
+
+        # Typing decision (architecture.md §4). Leading zeros veto DOUBLE even
+        # at a 100% parse rate: "007" is an identifier, and casting it to 7
+        # silently destroys the user's data.
+        is_numeric = (
+            total > 0
+            and not has_leading_zero
+            and (numeric / total) >= NUMERIC_RATIO
         )
-    elif operation == "sum":
-        result = f"sum = {sum(numbers):g}"
-    elif operation in ("avg", "average", "mean"):
-        result = f"average = {sum(numbers) / len(numbers):g}"
-    elif operation == "min":
-        result = f"min = {min(numbers):g}"
-    elif operation == "max":
-        result = f"max = {max(numbers):g}"
-    else:
-        return f"aggregate error: unknown operation {operation!r}. Use sum, avg, min, max, count, or count_empty."
 
-    return (
-        f"Sheet '{resolved}', column '{column}' ({total_rows} data rows, "
-        f"{len(numbers)} numeric, {non_numeric} non-numeric, {empty} empty): {result}"
-    )
+        col: dict[str, Any] = {
+            "index": c,
+            "header": header,
+            "sql_name": sql_name,
+            "sql_type": "DOUBLE" if is_numeric else "VARCHAR",
+            "numeric": numeric,
+            "text": text,
+            "empty": empty,
+            "total": total,
+            "distinct": len(counts),
+            "distinct_capped": len(counts) >= MAX_DISTINCT,
+            "top": sorted(counts.items(), key=lambda kv: -kv[1])[
+                : (len(counts) if len(counts) <= 12 else top_n)
+            ],
+            "all_values_shown": len(counts) <= 12 and len(counts) < MAX_DISTINCT,
+            "dirty": sorted(non_numeric.items(), key=lambda kv: -kv[1]),
+            "leading_zero": has_leading_zero,
+        }
+        if nums:
+            col["min"] = min(nums)
+            col["max"] = max(nums)
+            col["sum"] = sum(nums)
+        columns.append(col)
+
+    return columns, meta
+
+
+# ── Prompt rendering ─────────────────────────────────────────────────────────
+
+def render_profiles(columns: list[dict], meta: dict) -> str:
+    """Render the scan as the prompt's schema + statistics block.
+
+    This IS the text-to-SQL schema: name, type, cardinality and real sample
+    values are exactly what a SQL-generating model needs, and the same lines
+    answer most questions outright.
+    """
+    if not columns:
+        return ""
+
+    lines = [
+        f"Table: sheet   ({meta.get('data_rows', 0)} data rows, "
+        f"{len(columns)} columns)"
+    ]
+    for col in columns:
+        # ASCII only: this block is logged as well as prompted, and a Windows
+        # cp1252 console raises UnicodeEncodeError on arrows/symbols.
+        head = f"- {col['header']}  ->  sheet.{col['sql_name']} {col['sql_type']}"
+        if col["total"] == 0:
+            lines.append(f"{head}  — EMPTY (0 values, {col['empty']} empty cells)")
+            continue
+
+        distinct = "200+" if col["distinct_capped"] else str(col["distinct"])
+        # 60-char cap keeps real-world names (long company names) intact — a
+        # 24-char cut left the model unable to name values it was told it knew.
+        label = "All values" if col["all_values_shown"] else "Top"
+        top_s = ", ".join(f"{k[:60]!r}x{v}" for k, v in col["top"])
+        line = (
+            f"{head}\n"
+            f"    {col['total']} values ({col['numeric']} numeric, "
+            f"{col['text']} text, {col['empty']} empty), {distinct} distinct. "
+            f"{label}: {top_s}"
+        )
+        if "sum" in col:
+            line += (
+                f"\n    min {col['min']:g}, max {col['max']:g}, sum {col['sum']:g}"
+            )
+        if col["dirty"] and col["sql_type"] == "DOUBLE":
+            named = ", ".join(f"{k[:40]!r}x{v}" for k, v in col["dirty"])
+            line += (
+                f"\n    ! {col['text']} value(s) will not cast to a number and "
+                f"become NULL in SQL: {named}"
+            )
+        if col["leading_zero"]:
+            line += (
+                "\n    ! kept as VARCHAR - values have leading zeros "
+                "(identifiers, not quantities)"
+            )
+        lines.append(line)
+
+    return "\n".join(lines)
+
+
+def column_profiles(
+    sheet_data: Any, sheet_name: Optional[str] = None, top_n: int = 5
+) -> str:
+    """Convenience wrapper: scan + render in one call."""
+    columns, meta = profile_columns(sheet_data, sheet_name, top_n)
+    return render_profiles(columns, meta)

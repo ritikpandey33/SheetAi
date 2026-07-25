@@ -7,6 +7,7 @@ Phase 1 additions:
 - SheetVersion snapshot: taken BEFORE assistant message is saved (strict order)
 - sheet_context_snapshot: stored on session creation for future RAG filtering
 """
+import asyncio
 import uuid
 import re
 import json
@@ -24,7 +25,11 @@ from app.ai.prompt_builder import build_prompt
 from app.ai.planner import call_gpt
 from app.ai.validators import validate_actions, SERVER_SIDE_TOOLS
 from app.ai.product_help import get_product_help
-from app.ai.sheet_tools import read_range, aggregate
+from app.ai.sheet_tools import profile_columns, render_profiles
+from app.ai.projection import run_queries, run_queries_base, get_base_projection
+from app.ai.sheet_writes import compute_write, WRITE_ACTIONS, WriteError
+from app.db.delta_log import get_deltas, append_deltas
+from app.files.base_reader import read_window
 from app.db.version_utils import create_sheet_version
 
 router = APIRouter()
@@ -80,6 +85,33 @@ async def _maybe_snapshot_sheet(
     return await create_sheet_version(db, sheet, message_id=None)
 
 
+_PHANTOM_DONE = re.compile(
+    r"^\s*Done:.*?(?:\n|$)", re.IGNORECASE | re.MULTILINE
+)
+
+
+def _strip_phantom_completion(explanation: str, wrote: bool) -> str:
+    """Remove a model-authored "Done: …" line from a base-sheet explanation.
+
+    A completion claim is the SERVER's to make — it is the only party that knows
+    whether a delta was appended. This is a safety net for one observed failure:
+    the server's own "Done: Deleted column(s): X. You can undo this." note used
+    to be concatenated into the message body, which put it into conversation
+    history, and the model then reproduced it verbatim on a turn where it
+    emitted no action at all. The history leak is fixed at the source; this
+    catches any residue (old sessions, or a model imitating the phrasing) so a
+    phantom "Done" can never reach the user.
+    """
+    if not explanation:
+        return explanation
+    cleaned = _PHANTOM_DONE.sub("", explanation).strip()
+    if wrote:
+        return cleaned or explanation
+    if cleaned != explanation.strip():
+        cleaned = (cleaned + "\n\nNo changes were made to the sheet.").strip()
+    return cleaned
+
+
 def _summarize_outcomes(actions_json) -> str:
     """One-line execution summary for conversation history, e.g.
     "[executed: set_cell OK, delete_column FAILED (column not found)]".
@@ -98,7 +130,8 @@ def _summarize_outcomes(actions_json) -> str:
         if isinstance(result, dict):
             any_result = True
             if result.get("success"):
-                parts.append(f"{name} OK")
+                detail = result.get("detail")
+                parts.append(f"{name} OK ({detail})" if detail else f"{name} OK")
             else:
                 err = result.get("error") or "failed"
                 parts.append(f"{name} FAILED ({err})")
@@ -122,6 +155,9 @@ class SheetContext(BaseModel):
     # 1-based sheet row where the headers live (real exports carry junk rows
     # above the header — row 1 is NOT guaranteed to be it)
     header_row: Optional[int] = None
+    # Columns with inconsistent value types (numbers + text mixed, or numbers
+    # stored as text) — the model must inspect these before sorting/filtering
+    mixed_type_columns: list[str] = Field(default_factory=list)
 
 
 class ChatRequest(BaseModel):
@@ -141,15 +177,39 @@ class DroppedAction(BaseModel):
     reason: str
 
 
+class ExecutedQuery(BaseModel):
+    """A SQL query the model ran, surfaced to the user.
+
+    Silent-wrong-answer is the P0 failure class; visible SQL turns a mystery
+    into a debuggable bug. Never hide these, even on error.
+    """
+    purpose: str
+    sql: str
+    row_count: Optional[int] = None
+    ms: Optional[float] = None
+    error: Optional[str] = None
+
+
 class ChatResponse(BaseModel):
     message_id: str
     session_id: str
     explanation: str
     actions: list[ActionItem]
+    # SQL the model generated and ran for this turn (collapsed in the UI)
+    executed_sql: list[ExecutedQuery] = []
     # Actions the validator refused (unsupported/unknown/malformed) — the
     # frontend shows these as failed chips so nothing is silently swallowed.
     dropped_actions: list[DroppedAction] = []
     version_id: Optional[str] = None  # set when a SheetVersion snapshot was created
+    # Model-written checklist for mutating/multi-step turns (transparency)
+    plan: list[str] = []
+    # True when a base-file sheet's data changed via delta this turn, so the
+    # client must refresh its windowed view (undo available via /sheets/{id}/undo).
+    data_changed: bool = False
+    # SERVER-AUTHORED outcome of the writes this turn ("Done: …"). Kept out of
+    # `explanation` on purpose: the model must never be able to produce this
+    # sentence itself, and it must never enter conversation history as prose.
+    write_summary: Optional[str] = None
 
 
 # ── Main endpoint ─────────────────────────────────────────────────────────────
@@ -214,8 +274,45 @@ async def ai_chat(
         session.title = _generate_title(request.message)
 
     # 5. Build prompt with sheet context + conversation history
+    #
+    # ONE full-data scan per turn, reused for both the prompt text and the
+    # DuckDB projection's type schema (D7's three jobs, one pass). Off the
+    # event loop: ~210ms of blocking CPU per message would stall every other
+    # request on the worker at concurrency.
+    # Base-file sheets have no document to profile; schema + stats come from the
+    # base file (server truth). The client's getSheetContext only sees the ~2k
+    # loaded window, so it cannot be trusted for size or full-column stats here.
+    is_base = (sheet.storage_mode or "blob") == "base_file" and bool(sheet.base_file_url)
+    base_headers = [c.get("name") for c in (sheet.base_col_schema or [])]
+    # Deltas at the START of this turn: reads (schema + run_sql) see the current
+    # committed state. Writes later in the turn append on top.
+    base_deltas = await get_deltas(db, sheet.id) if is_base else []
+
+    sheet_profile = None
     context_dict = None
-    if request.context:
+    if is_base:
+        _con, base_cols, base_meta = await asyncio.to_thread(
+            get_base_projection, sheet.base_file_url, base_headers, sheet.name, base_deltas
+        )
+        sample = await asyncio.to_thread(read_window, sheet.base_file_url, base_deltas, 0, 5)
+        context_dict = {
+            "headers": [c["header"] for c in base_cols],
+            "sample_rows": sample.get("rows", []),
+            "total_rows": base_meta.get("data_rows", 0),
+            "total_cols": len(base_cols),
+            "sheet_name": sheet.name,
+            "header_row": 1,
+            # Columns typed VARCHAR yet carrying some numbers = numbers-as-text.
+            "mixed_type_columns": [
+                c["header"] for c in base_cols
+                if c["sql_type"] == "VARCHAR" and c["numeric"] > 0
+            ],
+            "column_profiles": render_profiles(base_cols, base_meta),
+        }
+    elif request.context:
+        sheet_profile = await asyncio.to_thread(
+            profile_columns, sheet.sheet_data, request.context.sheet_name
+        )
         context_dict = {
             "headers": request.context.headers,
             "sample_rows": request.context.sample_rows,
@@ -223,6 +320,9 @@ async def ai_chat(
             "total_cols": request.context.total_cols,
             "sheet_name": request.context.sheet_name,
             "header_row": request.context.header_row,
+            "mixed_type_columns": request.context.mixed_type_columns,
+            # Deterministic per-column stats, and the SQL schema for run_sql.
+            "column_profiles": render_profiles(*sheet_profile),
         }
 
     history_result = await db.execute(
@@ -248,8 +348,16 @@ async def ai_chat(
     messages = build_prompt(request.message, context_dict, history)
 
     # 6. Call GPT
+    protocol_failed: Optional[str] = None
     try:
         gpt_response = await call_gpt(messages)
+        # The planner degrades to wrapping the model's prose when the model
+        # can't produce valid JSON. That is an acceptable ANSWER to a question
+        # and a silent failure for a COMMAND — carry the marker so the turn is
+        # reported as degraded instead of passing for an ordinary reply.
+        protocol_failed = gpt_response.pop("protocol_failed", None)
+        if protocol_failed:
+            print(f"[ai] PROTOCOL FAILURE: {protocol_failed}")
     except ValueError as e:
         error_msg = ChatMessage(
             id=uuid.uuid4(),
@@ -276,13 +384,16 @@ async def ai_chat(
         raise HTTPException(status_code=422, detail=str(e))
 
     # 7b. Server-side tool rounds — resolved HERE, never sent to the frontend.
-    # Tools: get_product_help (product questions), read_range / aggregate
-    # (real data from the persisted sheet — the client flushes autosave
-    # before chatting, so the DB copy is current). Up to 2 rounds so the
-    # model can e.g. read a range and then aggregate; ordinary turns with no
-    # tool calls cost zero extra model calls.
+    # Tools: get_product_help (product questions) and run_sql (generated SQL
+    # over the DuckDB projection of the persisted sheet — the client flushes
+    # autosave before chatting, so the DB copy is current). Up to 3 rounds so
+    # a query can depend on a previous result; INDEPENDENT queries should be
+    # batched into one run_sql call instead of spending a round each. Ordinary
+    # turns with no tool calls cost zero extra model calls.
     sheet_name_ctx = request.context.sheet_name if request.context else None
-    for _tool_round in range(2):
+    last_tool_results: list[str] = []
+    executed_sql: list[dict] = []
+    for _tool_round in range(3):
         tool_calls = [a for a in validated["actions"] if a["name"] in SERVER_SIDE_TOOLS]
         if not tool_calls:
             break
@@ -293,13 +404,31 @@ async def ai_chat(
             try:
                 if name == "get_product_help":
                     output = get_product_help([params.get("topic", "")])
-                elif name == "read_range":
-                    output = read_range(sheet.sheet_data, params, sheet_name_ctx)
-                else:  # aggregate
-                    output = aggregate(sheet.sheet_data, params, sheet_name_ctx)
+                else:  # run_sql
+                    # The whole batch runs before the next model call — that,
+                    # not concurrency, is what makes batching worth having.
+                    if is_base:
+                        output, records = await asyncio.to_thread(
+                            run_queries_base,
+                            sheet.base_file_url,
+                            base_headers,
+                            sheet.name,
+                            base_deltas,
+                            params.get("queries") or [],
+                        )
+                    else:
+                        output, records = await asyncio.to_thread(
+                            run_queries,
+                            sheet.sheet_data,
+                            sheet_name_ctx,
+                            params.get("queries") or [],
+                            sheet_profile,
+                        )
+                    executed_sql.extend(records)
             except Exception as e:  # a tool bug must not kill the turn
                 output = f"{name} error: {e}"
-            results.append(f"── {name}({json.dumps(params)}) ──\n{output}")
+            results.append(f"── {name} ──\n{output}" if name != "run_sql" else output)
+        last_tool_results = results
 
         messages.append({"role": "assistant", "content": json.dumps(gpt_response)})
         messages.append({
@@ -325,10 +454,125 @@ async def ai_chat(
             }
             break
 
+    # Tool budget exhausted while the model STILL wants tools? Force one
+    # final no-tools answer instead of returning its planning text as if it
+    # were a result — that failure mode looked like the chat just stalling.
+    if any(a["name"] in SERVER_SIDE_TOOLS for a in validated["actions"]):
+        messages.append({"role": "assistant", "content": json.dumps(gpt_response)})
+        messages.append({
+            "role": "system",
+            "content": (
+                "TOOL BUDGET EXHAUSTED. Do NOT call any more tools. Answer the "
+                "user's question NOW in the 'explanation' field using only the "
+                "tool results already gathered above. If they are not enough "
+                "to answer exactly, say so and state what you could determine. "
+                "Return actions: []."
+            ),
+        })
+        try:
+            gpt_response = await call_gpt(messages)
+            validated = validate_actions(gpt_response)
+        except ValueError:
+            validated = {
+                "explanation": (
+                    "I couldn't finish answering within my tool budget. "
+                    "Here's what I found so far:\n\n" + "\n\n".join(last_tool_results)
+                ),
+                "actions": [],
+                "dropped_actions": [],
+            }
+
     # Safety net: tool actions must never reach the client executor.
     validated["actions"] = [
         a for a in validated["actions"] if a["name"] not in SERVER_SIDE_TOOLS
     ]
+
+    # ── Base-file sheets: DATA writes go through SQL -> delta, NOT the facade ──
+    # The client windowed grid holds only ~2k rows, so a facade write there is a
+    # phantom. Intercept data-write actions and apply them as deltas server-side;
+    # they never reach the frontend. Formatting/structure isn't supported on base
+    # sheets yet, so it's dropped honestly rather than silently no-op'd.
+    data_changed = False
+    write_summary: Optional[str] = None
+    # What ACTUALLY ran, recorded on the message. This is the only success record
+    # that exists for a base sheet, and it is what history replays — never the
+    # model's own prose. See the "phantom Done" scar in decisions.md.
+    write_outcomes: list[dict] = []
+    if is_base and validated["actions"]:
+        data_writes = [a for a in validated["actions"] if a["name"] in WRITE_ACTIONS]
+        others = [a for a in validated["actions"] if a["name"] not in WRITE_ACTIONS]
+        applied: list[str] = []
+        for a in data_writes:
+            try:
+                # Recompute against the latest deltas — each write builds on the last.
+                cur_deltas = await get_deltas(db, sheet.id)
+                con, columns, _m = await asyncio.to_thread(
+                    get_base_projection, sheet.base_file_url, base_headers, sheet.name, cur_deltas
+                )
+                entries, _count = await asyncio.to_thread(
+                    compute_write, con, columns, a["name"], a.get("params", {})
+                )
+                await append_deltas(db, sheet.id, entries)
+                summary = next((e["summary"] for e in entries if e.get("summary")), a["name"])
+                applied.append(summary)
+                data_changed = True
+                write_outcomes.append({
+                    "name": a["name"], "params": a.get("params", {}),
+                    "result": {"success": True, "detail": summary},
+                })
+            except WriteError as e:
+                applied.append(f"couldn't apply {a['name']}: {e}")
+                write_outcomes.append({
+                    "name": a["name"], "params": a.get("params", {}),
+                    "result": {"success": False, "error": str(e)},
+                })
+            except Exception as e:  # a write bug must not kill the turn
+                applied.append(f"error applying {a['name']}: {e}")
+                write_outcomes.append({
+                    "name": a["name"], "params": a.get("params", {}),
+                    "result": {"success": False, "error": str(e)},
+                })
+        for a in others:
+            write_outcomes.append({
+                "name": a["name"], "params": a.get("params", {}),
+                "result": {"success": False,
+                           "error": "not supported on large sheets yet"},
+            })
+        note_parts = []
+        if applied:
+            note_parts.append("Done: " + "; ".join(applied) + ". You can undo this.")
+        if others:
+            note_parts.append(
+                "(Formatting and structural edits aren't available on large sheets yet.)"
+            )
+        # The outcome is returned and rendered SEPARATELY — it is deliberately not
+        # concatenated into `explanation`. Putting it in the message body made it
+        # part of conversation history, and the model learned to reproduce
+        # "Done: Deleted column(s): X. You can undo this." as prose on a turn
+        # where it emitted no action at all — a confident claim with no write
+        # behind it. The success line must only ever be server-authored.
+        write_summary = " ".join(note_parts) or None
+        # Nothing goes to the facade for base sheets.
+        validated["actions"] = []
+
+    if is_base:
+        validated["explanation"] = _strip_phantom_completion(
+            validated["explanation"], data_changed
+        )
+
+    # A protocol failure is reported as a failed chip, NOT folded into the
+    # explanation — putting it in the message body is what contaminated history
+    # last time (D18). The model's prose is still shown, but it can no longer
+    # pass for a completed action.
+    if protocol_failed:
+        validated.setdefault("dropped_actions", []).append({
+            "name": "model response",
+            "reason": (
+                "the model replied with plain text instead of the required "
+                "JSON, so NOTHING was run. Its message below is only text. "
+                f"({protocol_failed})"
+            ),
+        })
 
     has_actions = len(validated["actions"]) > 0
 
@@ -348,7 +592,11 @@ async def ai_chat(
         session_id=session.id,
         role="assistant",
         content=validated["explanation"],
-        actions_json=validated["actions"],
+        # For base sheets `actions` is emptied (nothing goes to the facade), so
+        # the server-verified write outcomes take its place — that is what
+        # _summarize_outcomes replays into history, in an unmistakably
+        # machine-voiced form the model cannot mistake for its own phrasing.
+        actions_json=write_outcomes or validated["actions"],
     )
     db.add(assistant_msg)
     await db.flush()  # flush so assistant_msg.id is now in chat_messages
@@ -364,6 +612,10 @@ async def ai_chat(
         session_id=str(session.id),
         explanation=validated["explanation"],
         actions=[ActionItem(**a) for a in validated["actions"]],
+        executed_sql=[ExecutedQuery(**q) for q in executed_sql],
         dropped_actions=[DroppedAction(**d) for d in validated.get("dropped_actions", [])],
         version_id=str(version.id) if version else None,  # frontend uses this for "↩ Undo" button
+        plan=validated.get("plan", []),
+        data_changed=data_changed,
+        write_summary=write_summary,
     )

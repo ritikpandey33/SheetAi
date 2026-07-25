@@ -17,7 +17,7 @@ import * as XLSX from 'xlsx';
 
 // Whole-snapshot autosave makes huge sheets pathological — refuse with an
 // honest error instead of degrading mysteriously. Server enforces the same cap.
-export const MAX_IMPORT_CELLS = 100_000;
+export const MAX_IMPORT_CELLS = 10_000_000;
 
 export class SpreadsheetImportError extends Error {}
 
@@ -38,7 +38,17 @@ const cellValue = (v: unknown): string | number | boolean | null => {
     return hasTime ? `${datePart} ${pad(d.getHours())}:${pad(d.getMinutes())}` : datePart;
   }
   const s = String(v).trim();
-  return s === '' ? null : s;
+  if (s === '') return null;
+  // Numbers stored as TEXT are endemic in real exports (one test file had
+  // 5,747 of 5,888 Qty cells as strings) and silently break sorting,
+  // filtering and formulas. Coerce conservatively — leading-zero IDs
+  // ("007"), separators and currency stay text. Mirrors the PDF importer's
+  // _coerce_cell_value in backend sheet_builder.py.
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(s)) {
+    const num = Number(s);
+    if (Number.isFinite(num) && String(num) === s) return num;
+  }
+  return s;
 };
 
 export interface ImportResult {
@@ -113,7 +123,11 @@ export async function parseSpreadsheetFile(file: File): Promise<ImportResult> {
       for (let c = 0; c < row.length; c++) {
         const v = cellValue(row[c]);
         if (v === null) continue;
-        (cellData[String(r)] ??= {})[String(c)] = { v };
+        // The explicit type tag matters: Univer's sort comparator STRINGIFIES
+        // any cell whose `t` is missing, so untagged numbers sort as text
+        // (9 > 144). CellValueType: 1=string, 2=number, 3=boolean.
+        const t = typeof v === 'number' ? 2 : typeof v === 'boolean' ? 3 : 1;
+        (cellData[String(r)] ??= {})[String(c)] = { v, t };
         cellCount++;
         hasData = true;
         if (c > maxCol) maxCol = c;

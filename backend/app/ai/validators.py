@@ -42,15 +42,16 @@ ALLOWED_ACTIONS = {
     "merge_cells":          {"required": ["range"]},           # direction optional (all|across|vertical)
     # Server-side tools — resolved in ai.py, never sent to the frontend.
     # get_product_help: topic optional (missing/unknown → full reference).
-    # read_range: needs 'range' (A1 style) OR 'column' — checked in the tool.
-    # aggregate: 'column' required; 'operation' defaults to sum.
+    # run_sql: 'queries' is a list of {purpose, sql}; each sql is validated as
+    # a single read-only SELECT in projection.py before it ever executes.
+    # Replaced read_range/aggregate/count_rows_where/list_empty_columns/
+    # inspect_column on 2026-07-19 (decisions.md D1).
     "get_product_help":     {"required": []},
-    "read_range":           {"required": []},
-    "aggregate":            {"required": ["column"]},
+    "run_sql":              {"required": ["queries"]},
 }
 
 # Tool actions ai.py resolves server-side; they must never reach the client.
-SERVER_SIDE_TOOLS = {"get_product_help", "read_range", "aggregate"}
+SERVER_SIDE_TOOLS = {"get_product_help", "run_sql"}
 
 # Actions with no implementation. Reported as "not supported" instead of
 # silently swallowed if the model emits one. (sort/dedupe/format/freeze/merge
@@ -58,6 +59,37 @@ SERVER_SIDE_TOOLS = {"get_product_help", "read_range", "aggregate"}
 UNSUPPORTED_ACTIONS = {
     "copy_rows_where",
 }
+
+
+def _normalize_run_sql(params: dict) -> dict:
+    """Coerce the shapes models actually emit for run_sql into one canonical
+    {"queries": [{"purpose": str, "sql": str}]}.
+
+    Same rationale as _normalize_actions: a structurally sloppy but SEMANTICALLY
+    correct query must not be dropped. Handled: a bare {"sql": ...}, a single
+    query dict instead of a list, and a list of plain SQL strings.
+    """
+    queries = params.get("queries")
+
+    # {"sql": "SELECT ..."} — single-query shorthand, no list at all
+    if queries is None and params.get("sql"):
+        queries = [{"purpose": params.get("purpose") or "query", "sql": params["sql"]}]
+    # {"queries": {...}} or {"queries": "SELECT ..."} — not yet a list
+    if isinstance(queries, (dict, str)):
+        queries = [queries]
+    if not isinstance(queries, list):
+        return params
+
+    normalized = []
+    for q in queries:
+        if isinstance(q, str):
+            normalized.append({"purpose": "query", "sql": q})
+        elif isinstance(q, dict) and q.get("sql"):
+            normalized.append({
+                "purpose": str(q.get("purpose") or "query"),
+                "sql": str(q["sql"]),
+            })
+    return {**params, "queries": normalized}
 
 
 def _normalize_actions(raw_actions) -> list:
@@ -115,6 +147,12 @@ def _normalize_actions(raw_actions) -> list:
                 if required_param not in params and required_param in action:
                     params[required_param] = action[required_param]
                     print(f"[Validator] Normalized '{required_param}' from action level → params for '{name}'")
+
+        if name == "run_sql":
+            # Also catch a bare {"name": "run_sql", "sql": "..."} at action level
+            if "sql" not in params and isinstance(action.get("sql"), str):
+                params["sql"] = action["sql"]
+            params = _normalize_run_sql(params)
 
         normalized.append({"name": name, "params": params})
 
@@ -176,8 +214,13 @@ def validate_actions(gpt_response: dict) -> dict:
 
         validated_actions.append({"name": name, "params": params})
 
+    # Optional model-written checklist — surfaced to the user for transparency
+    raw_plan = gpt_response.get("plan")
+    plan = [str(p)[:120] for p in raw_plan[:6]] if isinstance(raw_plan, list) else []
+
     return {
         "explanation": gpt_response["explanation"],
         "actions": validated_actions,
         "dropped_actions": dropped_actions,
+        "plan": plan,
     }

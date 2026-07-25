@@ -29,15 +29,34 @@ import { ChatHistorySidebar, type SessionSummary } from './ChatHistorySidebar';
 interface Chip {
   name: string;
   ok: boolean | null; // true = executed, false = failed/dropped, null = historical (result unknown)
-  detail?: string;
+  detail?: string; // failure reason OR quantitative outcome ("112 row(s) deleted")
+}
+
+// A SQL query the AI generated and ran to answer a question. Always shown
+// (collapsed) — a silently wrong answer is the worst failure this product can
+// produce, and visible SQL turns a mystery into a bug the user can report.
+interface ExecutedQuery {
+  purpose: string;
+  sql: string;
+  row_count?: number | null;
+  ms?: number | null;
+  error?: string | null;
 }
 
 interface ChatMsg {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  plan?: string[]; // model's checklist for mutating/multi-step turns
   chips?: Chip[];
+  sql?: ExecutedQuery[]; // queries run to answer this turn
   versionId?: string | null;
+  // base-file sheet data changed via delta this turn (undo via /sheets/{id}/undo)
+  dataChanged?: boolean;
+  // SERVER-authored outcome of the writes ("Done: …"). Rendered as its own
+  // verified line, visually distinct from the model's prose — the assistant's
+  // text states intent, only this states what actually happened.
+  writeSummary?: string | null;
   saveWarning?: boolean; // changes applied but autosave failed (retrying)
   isError?: boolean;
   restored?: boolean; // loaded from history (slightly dimmed)
@@ -52,13 +71,19 @@ interface ChatPanelProps {
     total_cols: number;
     sheet_name: string;
     header_row: number;
+    mixed_type_columns: string[];
   };
   // Flush pending autosaves so backend data tools see current cell values
   onBeforeSend?: () => Promise<void>;
   onActionsReceived: (
     actions: ActionItem[]
   ) => Promise<{ result: ExecutionResult; saved: boolean } | null>;
-  onSheetRestore?: () => void; // called after undo so the sheet reloads
+  // Called after undo/redo so the sheet reloads; receives the restored
+  // state directly when the server provided it (skips a refetch)
+  onSheetRestore?: (restoredData?: any) => void;
+  // Called after a base-file sheet's data changed (AI write) or was undone, so
+  // the windowed renderer refetches. No payload — it re-reads from the server.
+  onDataChanged?: () => void;
 }
 
 const ACCEPTED_TYPES = '.pdf,.png,.jpg,.jpeg,.webp';
@@ -82,6 +107,7 @@ export const ChatPanel = ({
   onBeforeSend,
   onActionsReceived,
   onSheetRestore,
+  onDataChanged,
 }: ChatPanelProps) => {
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [input, setInput] = useState('');
@@ -144,7 +170,10 @@ export const ChatPanel = ({
           ? m.actions_json.map((a: any) => ({
               name: a.name ?? 'action',
               ok: typeof a.result?.success === 'boolean' ? a.result.success : null,
-              detail: a.result?.success === false ? a.result?.error ?? 'failed' : undefined,
+              detail:
+                a.result?.success === false
+                  ? a.result?.error ?? 'failed'
+                  : a.result?.detail ?? undefined,
             }))
           : undefined,
       versionId: m.version_id ?? null,
@@ -298,7 +327,7 @@ export const ChatPanel = ({
       const res = await api.post(`/api/sheets/${sheetId}/restore`, { version_id: msg.versionId });
       const redoId: string | null = res.data?.redo_version_id ?? null;
       setUndoneIds((prev) => new Map(prev).set(msg.id, redoId));
-      onSheetRestore?.();
+      onSheetRestore?.(res.data?.sheet_data);
     } catch (err: any) {
       console.error('[ChatPanel] Undo failed:', err);
       setMessages((prev) => [...prev, {
@@ -312,18 +341,39 @@ export const ChatPanel = ({
     }
   }, [sheetId, onSheetRestore]);
 
+  // Undo a base-file DATA change (delta revert). Distinct from version restore:
+  // base sheets have no sheet_data snapshots — undo drops the last delta batch.
+  const handleBaseUndo = useCallback(async (msg: ChatMsg) => {
+    setUndoingId(msg.id);
+    try {
+      await api.post(`/api/sheets/${sheetId}/undo`);
+      setUndoneIds((prev) => new Map(prev).set(msg.id, null));
+      onDataChanged?.();
+    } catch (err: any) {
+      console.error('[ChatPanel] Base undo failed:', err);
+      setMessages((prev) => [...prev, {
+        id: crypto.randomUUID(),
+        role: 'assistant',
+        content: `Undo failed: ${err.response?.data?.detail || err.message}`,
+        isError: true,
+      }]);
+    } finally {
+      setUndoingId(null);
+    }
+  }, [sheetId, onDataChanged]);
+
   const handleRedo = useCallback(async (msg: ChatMsg) => {
     const redoId = undoneIds.get(msg.id);
     if (!redoId) return;
     setUndoingId(msg.id);
     try {
-      await api.post(`/api/sheets/${sheetId}/restore`, { version_id: redoId });
+      const res = await api.post(`/api/sheets/${sheetId}/restore`, { version_id: redoId });
       setUndoneIds((prev) => {
         const next = new Map(prev);
         next.delete(msg.id); // back to the applied state → Undo available again
         return next;
       });
-      onSheetRestore?.();
+      onSheetRestore?.(res.data?.sheet_data);
     } catch (err: any) {
       console.error('[ChatPanel] Redo failed:', err);
     } finally {
@@ -402,8 +452,18 @@ export const ChatPanel = ({
         { signal }
       );
 
-      const { message_id, session_id, explanation, actions, dropped_actions, version_id } =
-        response.data;
+      const {
+        message_id,
+        session_id,
+        explanation,
+        actions,
+        dropped_actions,
+        version_id,
+        plan,
+        executed_sql,
+        data_changed,
+        write_summary,
+      } = response.data;
 
       // Persist / migrate session identity
       if (session_id && session_id !== sessionIdRef.current) {
@@ -432,7 +492,7 @@ export const ChatPanel = ({
             chips.push({
               name: r.action,
               ok: r.success,
-              detail: r.success ? undefined : r.error || 'failed to execute',
+              detail: r.success ? r.detail : r.error || 'failed to execute',
             });
           }
           anySucceeded = outcome.result.succeeded > 0;
@@ -446,6 +506,7 @@ export const ChatPanel = ({
                 action: r.action,
                 success: r.success,
                 error: r.error ?? null,
+                detail: r.detail ?? null,
               })),
             }).catch((err) => console.warn('[ChatPanel] Result report failed:', err));
           }
@@ -459,13 +520,20 @@ export const ChatPanel = ({
         chips.push({ name: d.name, ok: false, detail: d.reason });
       }
 
+      // Base-file sheet data changed via delta — refresh the windowed view.
+      if (data_changed) onDataChanged?.();
+
       setMessages((prev) => [...prev, {
         id: message_id || crypto.randomUUID(),
         role: 'assistant',
         content: explanation || 'Done.',
+        plan: Array.isArray(plan) && plan.length > 0 ? plan : undefined,
         chips: chips.length > 0 ? chips : undefined,
+        sql: Array.isArray(executed_sql) && executed_sql.length > 0 ? executed_sql : undefined,
         // Undo only when something actually changed
         versionId: anySucceeded ? version_id ?? null : null,
+        dataChanged: !!data_changed,
+        writeSummary: write_summary ?? null,
         saveWarning,
       }]);
     } catch (err: any) {
@@ -552,6 +620,16 @@ export const ChatPanel = ({
               ) : (
                 <div key={msg.id} className={`flex flex-col gap-1 max-w-[96%] ${msg.restored ? 'opacity-75' : ''}`}>
                   <span className="text-[10px] font-medium text-text-muted">SheetAI</span>
+                  {/* Model's checklist — visible plan before the answer */}
+                  {msg.plan && msg.plan.length > 0 && (
+                    <div className="bg-[#F7F5F0] border border-border rounded-md px-2 py-1.5 mb-0.5">
+                      {msg.plan.map((step, i) => (
+                        <div key={i} className="text-[10.5px] text-text-secondary leading-[16px]">
+                          {i + 1}. {step}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   {msg.isError ? (
                     <div className="text-[12px] leading-[18px] text-red-600">{msg.content}</div>
                   ) : (
@@ -562,28 +640,105 @@ export const ChatPanel = ({
 
                   {/* Honest action chips — from real execution results */}
                   {msg.chips && msg.chips.length > 0 && (
-                    <div className="flex flex-wrap gap-1 mt-0.5">
-                      {msg.chips.map((chip, i) => (
-                        <span
-                          key={i}
-                          title={chip.detail}
-                          className={`text-[10px] px-1.5 py-0.5 rounded border font-medium ${
-                            chip.ok === true
-                              ? 'bg-[#EEF5F1] border-[#C8E4D4] text-[#1E6B40]'
-                              : chip.ok === false
-                                ? 'bg-red-50 border-red-200 text-red-600'
-                                : 'bg-hover border-border text-text-secondary'
-                          }`}
-                        >
-                          {chip.ok === true ? '✓' : chip.ok === false ? '✗' : '·'} {chip.name}
-                        </span>
-                      ))}
-                    </div>
+                    <>
+                      <div className="flex flex-wrap gap-1 mt-0.5">
+                        {msg.chips.map((chip, i) => (
+                          <span
+                            key={i}
+                            title={chip.detail}
+                            className={`text-[10px] px-1.5 py-0.5 rounded border font-medium ${
+                              chip.ok === true
+                                ? 'bg-[#EEF5F1] border-[#C8E4D4] text-[#1E6B40]'
+                                : chip.ok === false
+                                  ? 'bg-red-50 border-red-200 text-red-600'
+                                  : 'bg-hover border-border text-text-secondary'
+                            }`}
+                          >
+                            {chip.ok === true ? '✓' : chip.ok === false ? '✗' : '·'} {chip.name}
+                          </span>
+                        ))}
+                      </div>
+                      {/* Quantitative outcomes — what ACTUALLY happened */}
+                      {msg.chips.some((c) => c.ok === true && c.detail) && (
+                        <div className="mt-0.5">
+                          {msg.chips.filter((c) => c.ok === true && c.detail).map((c, i) => (
+                            <div key={i} className="text-[10.5px] text-text-muted">
+                              → {c.detail}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  {/* The SQL behind the answer — collapsed, never hidden.
+                      Silent-wrong-answer is the P0 failure class; showing the
+                      query is what lets a user catch one. */}
+                  {msg.sql && msg.sql.length > 0 && (
+                    <details className="mt-1 group">
+                      <summary className="text-[10px] text-text-muted cursor-pointer select-none hover:text-text-secondary list-none">
+                        <span className="inline-block transition-transform group-open:rotate-90">›</span>{' '}
+                        {msg.sql.length === 1 ? 'View the query' : `View ${msg.sql.length} queries`}
+                        {msg.sql.some((q) => q.error) && (
+                          <span className="text-red-600"> · {msg.sql.filter((q) => q.error).length} failed</span>
+                        )}
+                      </summary>
+                      <div className="mt-1 flex flex-col gap-1.5">
+                        {msg.sql.map((q, i) => (
+                          <div key={i} className="bg-[#F7F5F0] border border-border rounded-md px-2 py-1.5">
+                            <div className="flex items-baseline justify-between gap-2">
+                              <span className="text-[10px] font-medium text-text-secondary">{q.purpose}</span>
+                              <span className="text-[9.5px] text-text-muted shrink-0">
+                                {q.error
+                                  ? 'failed'
+                                  : `${q.row_count ?? 0} row${q.row_count === 1 ? '' : 's'}${
+                                      q.ms != null ? ` · ${q.ms}ms` : ''
+                                    }`}
+                              </span>
+                            </div>
+                            <pre className="mt-1 text-[10px] leading-[15px] text-text-primary whitespace-pre-wrap break-words font-mono">
+                              {q.sql}
+                            </pre>
+                            {q.error && (
+                              <div className="mt-1 text-[10px] text-red-600 break-words">{q.error}</div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </details>
                   )}
 
                   {msg.saveWarning && (
                     <div className="text-[10.5px] text-amber-600 mt-0.5">
                       ⚠ Changes applied but not yet saved — autosave is retrying.
+                    </div>
+                  )}
+
+                  {/* The server's VERIFIED outcome. The message text above is
+                      the model's stated intent; this line is the only claim
+                      that something actually happened. */}
+                  {msg.writeSummary && (
+                    <div className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-2 py-1 mt-1">
+                      ✓ {msg.writeSummary}
+                    </div>
+                  )}
+
+                  {/* Base-file data change — undo drops the last delta batch */}
+                  {msg.dataChanged && (
+                    <div className="flex items-center gap-2 mt-0.5">
+                      <button
+                        className="text-[10.5px] text-text-muted hover:text-text-primary disabled:opacity-50 transition-colors"
+                        onClick={() => handleBaseUndo(msg)}
+                        disabled={undoingId === msg.id || undoneIds.has(msg.id)}
+                        title="Revert this change"
+                        type="button"
+                      >
+                        {undoneIds.has(msg.id)
+                          ? '✓ Undone'
+                          : undoingId === msg.id
+                            ? 'Undoing…'
+                            : '↩ Undo this change'}
+                      </button>
                     </div>
                   )}
 

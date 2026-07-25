@@ -1,70 +1,197 @@
 """
-Calls Grok 4.1 Fast via the xAI API (OpenAI-compatible).
+Sheet-chat planner model call. Two providers, both OpenAI-compatible:
+  - deepseek (default when DEEPSEEK_API_KEY is set): deepseek-v4-flash,
+    a non-thinking model — fast, cheap, no silent reasoning delay
+  - openai: gpt-5-mini with reasoning_effort pinned to "minimal"
+Select via SHEET_AI_PROVIDER; override the model id via SHEET_AI_MODEL.
 No LangChain, no LangGraph — direct SDK only.
 """
 import os
 import json
 from openai import AsyncOpenAI
 
+from app.ai.schemas import prepare
+from app.ai.validators import _normalize_actions
+
 
 async def call_gpt(messages: list[dict]) -> dict:
     """
-    Send messages to GPT and parse the JSON response.
-    
+    Send messages to the planner model and parse the JSON response.
+
     Args:
         messages: The messages array from prompt_builder
-        
+
     Returns:
         Parsed dict with 'explanation' and 'actions' keys
-        
-    Raises:
-        ValueError: If GPT returns non-JSON or unparseable content
-    """
-    # Prefer xAI Grok; fall back to OpenAI if XAI_API_KEY is not configured
-    xai_key = os.environ.get("XAI_API_KEY")
-    openai_key = os.environ.get("OPENAI_API_KEY")
 
-    if xai_key:
-        # Use Grok 4.1 Fast via xAI's OpenAI-compatible API
-        api_key = xai_key
-        base_url = "https://api.x.ai/v1"
-        model = os.environ.get("AI_MODEL", "grok-4.1-fast")
-    elif openai_key:
-        # Fall back to OpenAI (useful during transition)
+    Raises:
+        ValueError: If the model returns non-JSON or unparseable content
+    """
+    deepseek_key = os.environ.get("DEEPSEEK_API_KEY")
+    openai_key = os.environ.get("OPENAI_API_KEY")
+    provider = os.environ.get(
+        "SHEET_AI_PROVIDER", "deepseek" if deepseek_key else "openai"
+    ).lower()
+
+    if provider == "deepseek":
+        if not deepseek_key:
+            raise ValueError("SHEET_AI_PROVIDER=deepseek but DEEPSEEK_API_KEY is not set in .env")
+        api_key = deepseek_key
+        base_url = "https://api.deepseek.com"
+        model = os.environ.get("SHEET_AI_MODEL", "deepseek-v4-flash")
+        # thinking DISABLED is essential, not just faster: v4-flash in its
+        # default thinking mode intermittently returns whitespace-only
+        # content under json_object (reproduced deterministically with long
+        # histories). Non-thinking: clean JSON, ~3x fewer output tokens.
+        extra = {
+            "temperature": 0.1,
+            "extra_body": {"thinking": {"type": "disabled"}},
+        }
+    elif provider == "openai":
+        if not openai_key:
+            raise ValueError("SHEET_AI_PROVIDER=openai but OPENAI_API_KEY is not set in .env")
         api_key = openai_key
-        base_url = None  # Use OpenAI default
-        model = "gpt-4o-mini"
-        print("[planner] XAI_API_KEY not set — falling back to OpenAI gpt-4o-mini")
+        base_url = None  # OpenAI default
+        model = os.environ.get("SHEET_AI_MODEL", "gpt-5-mini")
+        # gpt-5 family: no custom temperature (rejected); reasoning effort
+        # pinned to "minimal" — constrained JSON planning must not burn
+        # seconds of silent thinking per call (the product's latency thesis).
+        if model.startswith("gpt-5"):
+            extra = {"reasoning_effort": os.environ.get("SHEET_AI_REASONING", "minimal")}
+        else:
+            extra = {"temperature": 0.1}
     else:
-        raise ValueError("No AI API key configured. Set XAI_API_KEY or OPENAI_API_KEY in .env")
+        raise ValueError(f"Unknown SHEET_AI_PROVIDER: {provider!r} (use 'deepseek' or 'openai')")
 
     client = AsyncOpenAI(
         api_key=api_key,
         **({"base_url": base_url} if base_url else {}),
     )
 
-    response = await client.chat.completions.create(
-        model=model,
-        messages=messages,
-        temperature=0.1,  # Low temperature for deterministic JSON output
-        response_format={"type": "json_object"},  # Force JSON mode
-    )
+    # DeepSeek v4's json_object mode is DEFECTIVE for some prompts: the
+    # grammar-constrained decoder deterministically emits a few whitespace
+    # tokens and stops (reproduced 12/12 on both flash and pro; same prompt
+    # answers fine without the constraint). Recovery chain:
+    #   attempt 1: json_object (fast, works for the vast majority of turns)
+    #   attempt 2: NO response_format + explicit nudge; lenient JSON
+    #              extraction handles wrapping prose
+    #   last resort: non-empty plain text is wrapped as a read-only answer
+    #              ({explanation: text, actions: []}) — the user gets their
+    #              answer instead of a 502; a model that failed the protocol
+    #              twice must not be trusted with actions anyway.
+    last_error = "unknown"
+    plain_text_fallback: str | None = None
+    # Set when a response PARSED as JSON but failed the envelope schema. The
+    # retry then quotes the actual problem instead of a generic "that wasn't
+    # JSON" — same call budget, a far better correction signal.
+    schema_errors: list[str] = []
+    salvaged: dict | None = None
 
-    raw_content = response.choices[0].message.content
+    for attempt in range(2):
+        use_json_mode = attempt == 0
+        if schema_errors:
+            nudge = (
+                "Your previous response was JSON but did not match the required "
+                "format: " + "; ".join(schema_errors) + ". Answer again, "
+                "outputting ONLY a JSON object shaped exactly like "
+                '{"explanation": "...", "actions": [{"name": "...", '
+                '"params": {...}}]}. Use "actions": [] if no action is needed.'
+            )
+        else:
+            nudge = (
+                "Your previous response was empty or not valid JSON. Answer "
+                "the user's request again. Output ONLY the JSON object in the "
+                "required format ({\"explanation\": ..., \"actions\": [...]}), "
+                "nothing else."
+            )
+        attempt_messages = messages if use_json_mode else messages + [{
+            "role": "system", "content": nudge,
+        }]
+        response = await client.chat.completions.create(
+            model=model,
+            messages=attempt_messages,
+            **({"response_format": {"type": "json_object"}} if use_json_mode else {}),
+            **extra,
+        )
+        raw_content = (response.choices[0].message.content or "").strip()
 
-    if not raw_content:
-        raise ValueError("GPT returned empty response")
+        # ── DEBUG: print raw response to backend terminal ──────────────
+        print("\n" + "=" * 60)
+        print(f"[planner] Model: {model} (attempt {attempt + 1}, json_mode={use_json_mode})")
+        print(f"[planner] RAW RESPONSE:\n{raw_content[:3000]}")
+        print("=" * 60 + "\n")
+        # ────────────────────────────────────────────────────────────────
 
-    # ── DEBUG: print raw response to backend terminal ──────────────────
-    print("\n" + "=" * 60)
-    print(f"[planner] Model: {model}")
-    print(f"[planner] RAW RESPONSE:\n{raw_content[:3000]}")
-    print("=" * 60 + "\n")
-    # ──────────────────────────────────────────────────────────────────
+        parsed = _parse_json_lenient(raw_content)
+        if parsed is not None:
+            # Canonicalize the salvageable shapes, then check the envelope —
+            # and surface anything normalization had to throw away.
+            parsed, schema_errors = prepare(parsed, _normalize_actions)
+            if not schema_errors:
+                return parsed
+            # Valid JSON, wrong shape. Previously this sailed through and
+            # `_normalize_actions` quietly yielded [] — a turn that did nothing
+            # and said nothing. Keep it as a fallback but retry with the reason.
+            salvaged = parsed
+            last_error = "schema mismatch: " + "; ".join(schema_errors)
+            print(f"[planner] SCHEMA MISMATCH (attempt {attempt + 1}): {last_error}")
+            continue
 
+        schema_errors = []
+        if raw_content:
+            plain_text_fallback = raw_content
+        last_error = "empty response" if not raw_content else f"non-JSON output: {raw_content[:200]!r}"
+
+    if salvaged is not None:
+        # JSON that never matched the envelope. Keep whatever explanation it
+        # gave, run NOTHING, and mark the turn degraded — a wrongly-shaped plan
+        # is not a plan, and must not pass for an ordinary reply.
+        explanation = salvaged.get("explanation")
+        return {
+            "explanation": (
+                str(explanation) if isinstance(explanation, (str, int, float))
+                else "I couldn't produce a valid plan for that."
+            ),
+            "actions": [],
+            "protocol_failed": (
+                f"{model} returned JSON that did not match the required format "
+                f"after 2 attempts ({'; '.join(schema_errors)[:160]})"
+            ),
+        }
+
+    if plain_text_fallback:
+        print(f"[planner] Falling back to plain-text wrap ({len(plain_text_fallback)} chars)")
+        # MARKED as degraded. This path returns the model's prose with no
+        # actions, which is a fine answer to a QUESTION and a silent failure
+        # for a COMMAND — the user asked to delete a column, the model wrote
+        # prose about deleting it, and nothing ran. Callers must be able to
+        # tell this apart from a genuine no-action turn and say so. Never
+        # present a protocol failure as an ordinary reply.
+        return {
+            "explanation": plain_text_fallback,
+            "actions": [],
+            "protocol_failed": (
+                f"{model} did not return valid JSON after 2 attempts "
+                f"({last_error[:120]})"
+            ),
+        }
+
+    raise ValueError(f"Model returned unusable output after retry ({last_error})")
+
+
+def _parse_json_lenient(content: str):
+    """Parse model output as JSON; salvage the outermost {...} if the model
+    wrapped it in stray text. Returns None when nothing parseable exists."""
+    if not content:
+        return None
     try:
-        parsed = json.loads(raw_content)
-    except json.JSONDecodeError as e:
-        raise ValueError(f"GPT returned invalid JSON: {e}\nRaw: {raw_content[:500]}")
-
-    return parsed
+        return json.loads(content)
+    except json.JSONDecodeError:
+        pass
+    start, end = content.find("{"), content.rfind("}")
+    if start != -1 and end > start:
+        try:
+            return json.loads(content[start:end + 1])
+        except json.JSONDecodeError:
+            return None
+    return None

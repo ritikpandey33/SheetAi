@@ -11,7 +11,7 @@
  * That logic belongs in the FastAPI backend.
  */
 import type { Univer } from '@univerjs/core';
-import { executeAction } from './univerAdapter';
+import { executeAction, consumeLastActionDetail } from './univerAdapter';
 
 export interface ActionItem {
   name: string;
@@ -22,7 +22,9 @@ export interface ExecutionResult {
   total: number;
   succeeded: number;
   failed: number;
-  results: { action: string; success: boolean; error?: string }[];
+  // detail = quantitative outcome ("112 row(s) deleted", "no duplicates
+  // found") — rendered in chat and reported back to the AI
+  results: { action: string; success: boolean; error?: string; detail?: string }[];
 }
 
 /**
@@ -38,7 +40,7 @@ export function executeActions(
   for (const action of actions) {
     try {
       const success = executeAction(univer, action.name, action.params);
-      results.push({ action: action.name, success });
+      results.push({ action: action.name, success, detail: consumeLastActionDetail() ?? undefined });
     } catch (e: any) {
       console.error(`[Executor] Action '${action.name}' threw:`, e);
       results.push({

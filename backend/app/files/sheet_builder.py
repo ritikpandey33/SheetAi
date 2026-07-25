@@ -182,9 +182,12 @@ def create_multi_sheet_snapshot(
             cell_data[str(r_idx)] = {}
             for c_idx, cell_value in enumerate(row):
                 if cell_value:
-                    # Header row stays text; data cells get numeric coercion
+                    # Header row stays text; data cells get numeric coercion.
+                    # Explicit type tag required: Univer's sort stringifies
+                    # untagged cells (1=string, 2=number).
                     v = cell_value if r_idx == 0 else _coerce_cell_value(cell_value)
-                    cell_data[str(r_idx)][str(c_idx)] = {"v": v}
+                    t = 2 if isinstance(v, (int, float)) and not isinstance(v, bool) else 1
+                    cell_data[str(r_idx)][str(c_idx)] = {"v": v, "t": t}
                 max_col = max(max_col, c_idx)
 
         sheets[sheet_id] = {
