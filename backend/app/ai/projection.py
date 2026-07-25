@@ -50,6 +50,11 @@ TABLE = "sheet"
 # not a correctness one — a miss costs one 163 ms rebuild.
 CACHE_SIZE = 8
 
+# Base-file projections are cached per base file and kept ADVANCEABLE, which
+# means each entry retains `base_raw` (all-VARCHAR) alongside the typed `_rows`
+# — roughly double the memory of the old build. Deliberately small.
+BASE_CACHE_SIZE = 2
+
 # Caps on what a single query returns TO THE MODEL. The projection can hold
 # millions of rows; the prompt cannot. Truncation is always announced — the
 # visible marker is what makes the model say "I can't compute this" instead of
@@ -394,79 +399,90 @@ def _profile_base(
     taken: set[str] = set()
 
     for i, header in enumerate(headers):
-        hq = header.replace('"', '""')
-        num = _numeric_expr(header)  # mirrors parse_number's NUMERIC_STRIP + cast
-
-        numeric, text, empty, mn, mx, sm, lz, distinct_ct = con.execute(
-            f"""
-            WITH v AS (
-              SELECT COALESCE(TRIM(CAST("{hq}" AS VARCHAR)), '') AS t, {num} AS n
-              FROM "{table}"
-            )
-            SELECT
-              COUNT(*) FILTER (WHERE t <> '' AND n IS NOT NULL),
-              COUNT(*) FILTER (WHERE t <> '' AND n IS NULL),
-              COUNT(*) FILTER (WHERE t = ''),
-              MIN(n), MAX(n), SUM(n),
-              COUNT(*) FILTER (WHERE regexp_matches(t, '^0[0-9]')),
-              COUNT(DISTINCT t) FILTER (WHERE t <> '')
-            FROM v
-            """
-        ).fetchone()
-
-        numeric, text, empty = int(numeric or 0), int(text or 0), int(empty or 0)
-        distinct_ct = int(distinct_ct or 0)
-        has_lz = int(lz or 0) > 0
-        total = numeric + text
-
         sql_name = sanitize_name(header, taken, i)
         taken.add(sql_name)
-
-        # Leading zeros veto DOUBLE even at 100% parse — "007" is an identifier.
-        is_numeric = total > 0 and not has_lz and (numeric / total) >= NUMERIC_RATIO
-
-        top_rows = con.execute(
-            f"""
-            SELECT t, COUNT(*) AS c FROM (
-              SELECT COALESCE(TRIM(CAST("{hq}" AS VARCHAR)), '') AS t FROM "{table}"
-            ) WHERE t <> '' GROUP BY t ORDER BY c DESC, t LIMIT 12
-            """
-        ).fetchall()
-        top = [(k, int(v)) for k, v in top_rows]
-
-        col: dict[str, Any] = {
-            "index": i,
-            "header": header,
-            "sql_name": sql_name,
-            "sql_type": "DOUBLE" if is_numeric else "VARCHAR",
-            "numeric": numeric,
-            "text": text,
-            "empty": empty,
-            "total": total,
-            "distinct": distinct_ct,
-            "distinct_capped": distinct_ct >= MAX_DISTINCT,
-            "top": top[: (distinct_ct if distinct_ct <= 12 else 5)],
-            "all_values_shown": distinct_ct <= 12 and distinct_ct < MAX_DISTINCT,
-            "dirty": [],
-            "leading_zero": has_lz,
-        }
-        if numeric > 0 and mn is not None:
-            col["min"], col["max"], col["sum"] = mn, mx, sm
-        if is_numeric:
-            # Name the minority values that will NULL out — the model warns on them.
-            dirty = con.execute(
-                f"""
-                SELECT t, COUNT(*) AS c FROM (
-                  SELECT COALESCE(TRIM(CAST("{hq}" AS VARCHAR)), '') AS t, {num} AS n
-                  FROM "{table}"
-                ) WHERE t <> '' AND n IS NULL GROUP BY t ORDER BY c DESC, t LIMIT 5
-                """
-            ).fetchall()
-            col["dirty"] = [(k, int(v)) for k, v in dirty]
-
-        columns.append(col)
+        columns.append(_profile_one(con, table, header, sql_name, i))
 
     return columns, meta
+
+
+def _profile_one(
+    con: duckdb.DuckDBPyConnection, table: str, header: str, sql_name: str, index: int
+) -> dict:
+    """Profile ONE column. Split out of `_profile_base` so an incremental
+    rebuild can re-profile only the columns a write could have changed —
+    profiling is 70-90% of a projection build (measured), and most writes touch
+    one column or none. `sql_name` is passed in rather than derived here,
+    because collision disambiguation depends on the whole ordered column set.
+    """
+    hq = header.replace('"', '""')
+    num = _numeric_expr(header)  # mirrors parse_number's NUMERIC_STRIP + cast
+
+    numeric, text, empty, mn, mx, sm, lz, distinct_ct = con.execute(
+        f"""
+        WITH v AS (
+          SELECT COALESCE(TRIM(CAST("{hq}" AS VARCHAR)), '') AS t, {num} AS n
+          FROM "{table}"
+        )
+        SELECT
+          COUNT(*) FILTER (WHERE t <> '' AND n IS NOT NULL),
+          COUNT(*) FILTER (WHERE t <> '' AND n IS NULL),
+          COUNT(*) FILTER (WHERE t = ''),
+          MIN(n), MAX(n), SUM(n),
+          COUNT(*) FILTER (WHERE regexp_matches(t, '^0[0-9]')),
+          COUNT(DISTINCT t) FILTER (WHERE t <> '')
+        FROM v
+        """
+    ).fetchone()
+
+    numeric, text, empty = int(numeric or 0), int(text or 0), int(empty or 0)
+    distinct_ct = int(distinct_ct or 0)
+    has_lz = int(lz or 0) > 0
+    total = numeric + text
+
+    # Leading zeros veto DOUBLE even at 100% parse — "007" is an identifier.
+    is_numeric = total > 0 and not has_lz and (numeric / total) >= NUMERIC_RATIO
+
+    top_rows = con.execute(
+        f"""
+        SELECT t, COUNT(*) AS c FROM (
+          SELECT COALESCE(TRIM(CAST("{hq}" AS VARCHAR)), '') AS t FROM "{table}"
+        ) WHERE t <> '' GROUP BY t ORDER BY c DESC, t LIMIT 12
+        """
+    ).fetchall()
+    top = [(k, int(v)) for k, v in top_rows]
+
+    col: dict[str, Any] = {
+        "index": index,
+        "header": header,
+        "sql_name": sql_name,
+        "sql_type": "DOUBLE" if is_numeric else "VARCHAR",
+        "numeric": numeric,
+        "text": text,
+        "empty": empty,
+        "total": total,
+        "distinct": distinct_ct,
+        "distinct_capped": distinct_ct >= MAX_DISTINCT,
+        "top": top[: (distinct_ct if distinct_ct <= 12 else 5)],
+        "all_values_shown": distinct_ct <= 12 and distinct_ct < MAX_DISTINCT,
+        "dirty": [],
+        "leading_zero": has_lz,
+    }
+    if numeric > 0 and mn is not None:
+        col["min"], col["max"], col["sum"] = mn, mx, sm
+    if is_numeric:
+        # Name the minority values that will NULL out — the model warns on them.
+        dirty = con.execute(
+            f"""
+            SELECT t, COUNT(*) AS c FROM (
+              SELECT COALESCE(TRIM(CAST("{hq}" AS VARCHAR)), '') AS t, {num} AS n
+              FROM "{table}"
+            ) WHERE t <> '' AND n IS NULL GROUP BY t ORDER BY c DESC, t LIMIT 5
+            """
+        ).fetchall()
+        col["dirty"] = [(k, int(v)) for k, v in dirty]
+
+    return col
 
 
 # The row-identity column carried through the base file. Kept in the internal
@@ -555,6 +571,133 @@ def _apply_deltas(con: duckdb.DuckDBPyConnection, table: str, deltas: list[dict]
                 con.execute(f'ALTER TABLE "{table}" ADD COLUMN "{name.replace(chr(34), chr(34) * 2)}" VARCHAR')
 
 
+def _stale_profile_headers(pending: list[dict]) -> Optional[set[str]]:
+    """Which column profiles `pending` invalidates. `None` means ALL of them.
+
+    Profiles are aggregates over the column's values, so what invalidates one is
+    precise:
+
+      * `update` on column C  -> only C changed; every other column's values and
+        the row set are untouched.
+      * `drop_column`         -> the remaining columns are untouched.
+      * `rename_column`       -> values unchanged; the profile just follows the
+        new name (see `_rename_map`).
+      * `add_column`          -> profile the new column only.
+      * `delete` / `insert`   -> the ROW SET changed, so every count, min/max/sum
+        and distinct is stale — and so is the numeric ratio, which decides the
+        column's TYPE. Deleting the dirty rows can legitimately flip a column
+        from VARCHAR to DOUBLE. Reusing a profile through a row change would
+        resurrect the "3 dirty cells break a whole column" scar, so it forces a
+        full re-profile.
+
+    Anything unrecognised returns None. A wrong type is far more expensive than
+    a slow rebuild.
+    """
+    stale: set[str] = set()
+    for d in pending:
+        op = d.get("op")
+        p = d.get("payload") or {}
+        if op in ("delete", "insert"):
+            return None
+        if op == "update":
+            col = p.get("column")
+            if not col:
+                return None
+            stale.add(col)
+        elif op == "add_column":
+            name = p.get("name")
+            if not name:
+                return None
+            stale.add(name)
+        elif op == "rename_column":
+            if not p.get("from") or not p.get("to"):
+                return None
+        elif op == "drop_column":
+            if not p.get("column"):
+                return None
+        else:
+            return None
+    return stale
+
+
+def _rename_map(pending: list[dict]) -> dict[str, str]:
+    """old header -> current header, following chained renames, so a cached
+    profile can be matched to the column it now belongs to."""
+    mapping: dict[str, str] = {}
+    for d in pending:
+        if d.get("op") != "rename_column":
+            continue
+        p = d.get("payload") or {}
+        frm, to = p.get("from"), p.get("to")
+        if not frm or not to:
+            continue
+        source = next((k for k, v in mapping.items() if v == frm), frm)
+        mapping[source] = to
+    return mapping
+
+
+def _rebuild_typed(con: duckdb.DuckDBPyConnection, columns: list[dict]) -> None:
+    """(Re)create `_rows` (typed, WITH __rowid) and the model-facing `sheet`
+    view over `base_raw`. Cheap relative to profiling (~234 ms at 100k rows)."""
+    con.execute(f'DROP VIEW IF EXISTS "{TABLE}"')
+    con.execute("DROP TABLE IF EXISTS _rows")
+    if not columns:
+        con.execute(f'CREATE TABLE "{TABLE}" (empty_sheet VARCHAR)')
+        return
+    typed = ", ".join(
+        (
+            f'{_numeric_expr(c["header"])} AS "{c["sql_name"]}"'
+            if c["sql_type"] == "DOUBLE"
+            else f'"{c["header"]}" AS "{c["sql_name"]}"'
+        )
+        for c in columns
+    )
+    con.execute(f'CREATE TABLE _rows AS SELECT "{ROWID}", {typed} FROM base_raw')
+    sheet_cols = ", ".join(f'"{c["sql_name"]}"' for c in columns)
+    con.execute(f'CREATE VIEW "{TABLE}" AS SELECT {sheet_cols} FROM _rows')
+
+
+def _advance_profiles(
+    con: duckdb.DuckDBPyConnection,
+    prev_columns: list[dict],
+    effective: list[str],
+    sheet_name: str,
+    stale: Optional[set[str]],
+    renames: dict[str, str],
+) -> tuple[list[dict], dict]:
+    """Column profiles for `effective`, reusing cached ones where provably safe.
+
+    `stale is None` re-profiles everything.
+
+    **`sql_name` is always re-derived, never reused.** Names are assigned by
+    walking `effective` in order exactly as a fresh build does, so an advanced
+    projection is byte-identical to a rebuilt one. Reusing the cached name broke
+    that: after a rename, `Country` -> `Nation` kept the sql_name `country`, so
+    the same sheet had different column names depending on whether the cache
+    happened to be warm. Only the expensive part — the statistics — is reused.
+    """
+    total_rows = int(con.execute('SELECT COUNT(*) FROM "base_raw"').fetchone()[0])
+    meta = {"sheet_name": sheet_name or "", "header_row": 0, "data_rows": total_rows}
+
+    by_header = {c["header"]: c for c in prev_columns}
+    for old, new in renames.items():
+        if old in by_header:
+            by_header[new] = {**by_header.pop(old), "header": new}
+
+    columns: list[dict] = []
+    taken: set[str] = set()
+    for i, header in enumerate(effective):
+        sql_name = sanitize_name(header, taken, i)
+        taken.add(sql_name)
+        cached = by_header.get(header) if stale is not None and header not in stale else None
+        if cached is not None:
+            columns.append({**cached, "index": i, "header": header, "sql_name": sql_name})
+        else:
+            columns.append(_profile_one(con, "base_raw", header, sql_name, i))
+
+    return columns, meta
+
+
 def _build_from_base(
     base_file_url: str, headers: list[str], sheet_name: str, deltas: list[dict]
 ) -> tuple:
@@ -579,22 +722,12 @@ def _build_from_base(
         r[0] for r in con.execute("DESCRIBE base_raw").fetchall() if r[0] != ROWID
     ]
     columns, meta = _profile_base(con, "base_raw", effective, sheet_name)
+    _rebuild_typed(con, columns)
 
-    if not columns:
-        con.execute(f'CREATE TABLE "{TABLE}" (empty_sheet VARCHAR)')
-    else:
-        typed = ", ".join(
-            (
-                f'{_numeric_expr(c["header"])} AS "{c["sql_name"]}"'
-                if c["sql_type"] == "DOUBLE"
-                else f'"{c["header"]}" AS "{c["sql_name"]}"'
-            )
-            for c in columns
-        )
-        con.execute(f'CREATE TABLE _rows AS SELECT "{ROWID}", {typed} FROM base_raw')
-        sheet_cols = ", ".join(f'"{c["sql_name"]}"' for c in columns)
-        con.execute(f'CREATE VIEW "{TABLE}" AS SELECT {sheet_cols} FROM _rows')
-    con.execute("DROP TABLE base_raw")
+    # `base_raw` is deliberately KEPT (it used to be dropped here). It is what
+    # lets a cached connection be walked forward one delta at a time instead of
+    # re-read from Parquet — deltas carry raw strings and must replay onto the
+    # raw table, not the typed one. Costs memory, so BASE_CACHE_SIZE is small.
 
     # Data is materialized; kill file + network access for model SQL.
     _try_settings(con, ("SET disabled_filesystems='LocalFileSystem'",))
@@ -608,6 +741,44 @@ def _base_version(deltas: list[dict]) -> int:
     return deltas[-1]["seq"] if deltas else 0
 
 
+def _advance_base(
+    entry: tuple, sheet_name: str, deltas: list[dict], have: int, want: int
+) -> Optional[tuple]:
+    """Walk a cached projection forward from delta `have` to `want`.
+
+    Returns the new (con, columns, meta) or None when a forward walk cannot be
+    trusted, in which case the caller rebuilds. Replay is safe on the
+    locked-down connection: `_load_temp` materializes an in-memory CSV and the
+    schema ops are ALTERs, so neither needs filesystem access (verified).
+    """
+    con, prev_columns, _prev_meta = entry
+    pending = [d for d in deltas if int(d.get("seq", 0)) > have]
+    if not pending:
+        return None
+    oldest = min(int(d.get("seq", 0)) for d in pending)
+    if oldest > have + 1:
+        return None                      # gap — the list doesn't bridge it
+
+    stale = _stale_profile_headers(pending)
+    renames = _rename_map(pending)
+
+    started = time.perf_counter()
+    _apply_deltas(con, "base_raw", pending)
+    effective = [
+        r[0] for r in con.execute("DESCRIBE base_raw").fetchall() if r[0] != ROWID
+    ]
+    columns, meta = _advance_profiles(
+        con, prev_columns, effective, sheet_name, stale, renames
+    )
+    _rebuild_typed(con, columns)
+    meta = {
+        **meta,
+        "build_ms": round((time.perf_counter() - started) * 1000, 1),
+        "incremental": True,
+    }
+    return con, columns, meta
+
+
 def get_base_projection(
     base_file_url: str,
     headers: list[str],
@@ -615,25 +786,54 @@ def get_base_projection(
     deltas: Optional[list[dict]] = None,
 ) -> tuple:
     """Cached (con, columns, meta) for a base-file sheet at its current delta
-    version. Keyed on (base-file URL, delta seq) — a new delta changes the key
-    and forces a rebuild, so a query can never see pre-edit data."""
+    version.
+
+    Cached per BASE FILE and advanced incrementally, not keyed by version. The
+    version-keyed cache it replaces was correct but discarded a fully built
+    projection on every write, so the next AI turn paid a full rebuild
+    (1.9-5.5 s measured, of which profiling is 70-90%). Since the log is
+    append-only, most writes can be walked forward instead — and a write that
+    touches one column, or only the schema, does not invalidate the other
+    columns' profiles at all.
+
+    Falls back to a full rebuild whenever a forward walk can't be trusted: the
+    version went backwards (an undo shrank the log), the delta list has a gap,
+    or the pending ops could have changed the ROW SET and therefore every
+    column's type. Serving a stale projection would be a silently-wrong answer.
+    """
     deltas = deltas or []
-    key = f"{base_file_url}@{_base_version(deltas)}"
-    hit = _base_cache.get(key)
+    want = _base_version(deltas)
+    hit = _base_cache.get(base_file_url)
+
     if hit is not None:
-        _base_cache.move_to_end(key)
-        return hit
+        entry, have = hit
+        if have == want:
+            _base_cache.move_to_end(base_file_url)
+            return entry
+        if have < want:
+            advanced = _advance_base(entry, sheet_name or "", deltas, have, want)
+            if advanced is not None:
+                _base_cache[base_file_url] = (advanced, want)
+                _base_cache.move_to_end(base_file_url)
+                return advanced
+        # Backwards (undo) or unbridgeable — the cached tables cannot be walked
+        # to the requested state.
+        try:
+            entry[0].close()
+        except duckdb.Error:
+            pass
+        _base_cache.pop(base_file_url, None)
 
     result = _build_from_base(base_file_url, headers, sheet_name or "", deltas)
-    _base_cache[key] = result
-    _base_cache.move_to_end(key)
-    while len(_base_cache) > CACHE_SIZE:
-        _, (old_con, _c, _m) = _base_cache.popitem(last=False)
+    _base_cache[base_file_url] = (result, want)
+    _base_cache.move_to_end(base_file_url)
+    while len(_base_cache) > BASE_CACHE_SIZE:
+        _, ((old_con, _c, _m), _v) = _base_cache.popitem(last=False)
         try:
             old_con.close()
         except duckdb.Error:
             pass
-    return _base_cache[key]
+    return result
 
 
 def run_queries_base(
