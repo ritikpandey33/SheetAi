@@ -43,6 +43,23 @@ interface ExecutedQuery {
   error?: string | null;
 }
 
+/** A change the agent wants to make. The count was MEASURED server-side by
+ *  running the statement and rolling it back — never estimated by the model. */
+interface PendingWrite {
+  approval_id: string;
+  purpose: string;
+  sql: string;
+  rows_affected: number;
+}
+
+/** A change that actually landed. Server-authored, like writeSummary. */
+interface WriteRecord {
+  purpose: string;
+  sql: string;
+  rows_affected: number;
+  batch_id: string;
+}
+
 interface ChatMsg {
   id: string;
   role: 'user' | 'assistant';
@@ -59,6 +76,14 @@ interface ChatMsg {
   saveWarning?: boolean; // changes applied but autosave failed (retrying)
   isError?: boolean;
   restored?: boolean; // loaded from history (slightly dimmed)
+  // ── Agent turns ──────────────────────────────────────────────────────────
+  // A goal-driven run pauses before writing. `pending` is what it wants to do,
+  // with real counts; `conversation` is the opaque state we hand straight back
+  // on resume — approval is stateless, nothing is held on the server.
+  pending?: PendingWrite[];
+  conversation?: any[];
+  committed?: WriteRecord[];
+  resolved?: boolean; // approvals already submitted for this turn
 }
 
 interface ChatPanelProps {
@@ -115,6 +140,11 @@ export const ChatPanel = ({
   // map is the whole signal.
   const [undoneIds, setUndoneIds] = useState<Map<string, string | null>>(new Map());
   const [undoingId, setUndoingId] = useState<string | null>(null);
+  // Goal mode: one request drives several steps and pauses for approval.
+  // Off by default — a plain question must never pay an agent's latency.
+  const [agentMode, setAgentMode] = useState(false);
+  const [skipped, setSkipped] = useState<Set<string>>(new Set());
+  const [approvingId, setApprovingId] = useState<string | null>(null);
   // Document context attached to THIS conversation (persisted per-session)
   const [docContext, setDocContext] = useState<{ filename: string; markdown: string } | null>(null);
 
@@ -334,6 +364,68 @@ export const ChatPanel = ({
     }
   }, [sheetId, onDataChanged]);
 
+  // ── Agent (goal) mode ─────────────────────────────────────────────────────
+
+  /** Turn an agent response into a chat message. */
+  const agentMsg = (d: any, id?: string): ChatMsg => ({
+    id: id ?? crypto.randomUUID(),
+    role: 'assistant',
+    content: d.explanation || '',
+    sql: d.executed_sql ?? [],
+    dataChanged: !!d.data_changed,
+    pending: d.pending ?? [],
+    conversation: d.conversation ?? [],
+    committed: d.committed ?? [],
+    writeSummary: (d.committed ?? []).length
+      ? `Done: ${d.committed.map((c: WriteRecord) =>
+          `${c.purpose} — ${c.rows_affected.toLocaleString()} row(s)`).join('; ')}. You can undo this.`
+      : null,
+  });
+
+  const runAgent = useCallback(async (goal: string) => {
+    try {
+      const res = await api.post(`/api/sheets/${sheetId}/agent`, { goal });
+      setMessages((prev) => [...prev, agentMsg(res.data)]);
+      if (res.data.data_changed) onDataChanged?.();
+    } catch (err: any) {
+      setMessages((prev) => [...prev, {
+        id: crypto.randomUUID(), role: 'assistant', isError: true,
+        content: `Agent run failed: ${err.response?.data?.detail || err.message}`,
+      }]);
+    }
+  }, [sheetId, onDataChanged]);
+
+  /** Submit the user's keep/skip decisions and let the run continue. */
+  const submitApprovals = useCallback(async (msg: ChatMsg) => {
+    if (!msg.pending?.length) return;
+    setApprovingId(msg.id);
+    const approvals: Record<string, boolean> = {};
+    const counted: Record<string, [string, string, number]> = {};
+    for (const p of msg.pending) {
+      approvals[p.approval_id] = !skipped.has(p.approval_id);
+      // Echo the measured count so an approved write does not re-run its
+      // execute-and-rollback server-side.
+      counted[p.approval_id] = [p.sql, p.purpose, p.rows_affected];
+    }
+    try {
+      const res = await api.post(`/api/sheets/${sheetId}/agent/resume`, {
+        approvals, conversation: msg.conversation ?? [], counted,
+      });
+      setMessages((prev) => [
+        ...prev.map((m) => (m.id === msg.id ? { ...m, resolved: true } : m)),
+        agentMsg(res.data),
+      ]);
+      if (res.data.data_changed) onDataChanged?.();
+    } catch (err: any) {
+      setMessages((prev) => [...prev, {
+        id: crypto.randomUUID(), role: 'assistant', isError: true,
+        content: `Couldn't apply: ${err.response?.data?.detail || err.message}`,
+      }]);
+    } finally {
+      setApprovingId(null);
+    }
+  }, [sheetId, skipped, onDataChanged]);
+
   // ── Send ──────────────────────────────────────────────────────────────────
   const handleSend = useCallback(async () => {
     const displayText = input.trim();
@@ -387,12 +479,20 @@ export const ChatPanel = ({
         messageToSend = `[Attached Document: ${docContext.filename} — re-injected for context]\n${docContext.markdown}\n\nUser message: ${displayText}`;
       }
 
-      // ── Main AI call ─────────────────────────────────────────────────────
-      // Flush pending autosaves first: the backend's read_range/aggregate
-      // tools read the persisted sheet, which must reflect current edits.
+      // Flush pending manual edits first: the backend reads the persisted
+      // sheet, which must reflect what is currently on screen.
       try {
         await onBeforeSend?.();
       } catch { /* a failed flush must not block chat */ }
+
+      // ── Goal mode: one request, several steps, pauses to be approved ─────
+      if (agentMode) {
+        await runAgent(messageToSend);
+        setIsRunning(false);
+        return;
+      }
+
+      // ── Main AI call (reactive: one question, one answer) ────────────────
       const context = getSheetContext();
       const response = await api.post(
         '/api/ai/chat',
@@ -503,6 +603,7 @@ export const ChatPanel = ({
   }, [
     input, attachedFiles, isRunning, sheetId, docContext,
     getSheetContext, onBeforeSend, onActionsReceived, saveDocCtx, loadDocCtx,
+    agentMode, runAgent,
   ]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -668,6 +769,64 @@ export const ChatPanel = ({
                   {/* The server's VERIFIED outcome. The message text above is
                       the model's stated intent; this line is the only claim
                       that something actually happened. */}
+                  {/* Goal mode paused: these are the changes it wants to
+                      make, each with a count the SERVER measured. Nothing has
+                      been written yet. */}
+                  {!!msg.pending?.length && !msg.resolved && (
+                    <div className="mt-1.5 rounded border border-amber-300 bg-amber-50 p-2">
+                      <div className="text-[10.5px] font-semibold uppercase tracking-wide text-amber-700 mb-1.5">
+                        {msg.pending.length} change{msg.pending.length > 1 ? 's' : ''} need your approval
+                      </div>
+                      <div className="flex flex-col gap-1.5">
+                        {msg.pending.map((p) => {
+                          const skip = skipped.has(p.approval_id);
+                          return (
+                            <label
+                              key={p.approval_id}
+                              className={`flex gap-2 items-start cursor-pointer text-[11.5px] ${skip ? 'opacity-45' : ''}`}
+                            >
+                              <input
+                                type="checkbox"
+                                className="mt-0.5"
+                                checked={!skip}
+                                disabled={approvingId === msg.id}
+                                onChange={() =>
+                                  setSkipped((prev) => {
+                                    const next = new Set(prev);
+                                    if (next.has(p.approval_id)) next.delete(p.approval_id);
+                                    else next.add(p.approval_id);
+                                    return next;
+                                  })
+                                }
+                              />
+                              <span>
+                                <span className={skip ? 'line-through' : ''}>{p.purpose}</span>
+                                <span className="ml-1 font-semibold tabular-nums">
+                                  · {p.rows_affected.toLocaleString()} row(s)
+                                </span>
+                                <code className="block mt-0.5 text-[10px] text-text-muted whitespace-pre-wrap break-all">
+                                  {p.sql}
+                                </code>
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                      <button
+                        type="button"
+                        className="mt-2 rounded bg-amber-700 px-2.5 py-1 text-[11px] font-medium text-white disabled:opacity-50"
+                        disabled={approvingId === msg.id}
+                        onClick={() => submitApprovals(msg)}
+                      >
+                        {approvingId === msg.id
+                          ? 'Applying…'
+                          : msg.pending.every((p) => skipped.has(p.approval_id))
+                            ? 'Skip all and continue'
+                            : 'Apply selected'}
+                      </button>
+                    </div>
+                  )}
+
                   {msg.writeSummary && (
                     <div className="text-[11px] text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-2 py-1 mt-1">
                       ✓ {msg.writeSummary}
@@ -769,6 +928,25 @@ export const ChatPanel = ({
                 className="hidden"
                 onChange={handleFileSelect}
               />
+              {/* Goal mode. Off by default: a plain question must never pay an
+                  agent's latency, so this is opt-in per message. */}
+              <button
+                className={`h-6 px-1.5 flex items-center justify-center rounded text-[10px] font-semibold uppercase tracking-wide shrink-0 transition-colors ${
+                  agentMode
+                    ? 'bg-amber-600 text-white'
+                    : 'text-text-muted hover:text-text-primary border border-border'
+                }`}
+                onClick={() => setAgentMode((v) => !v)}
+                title={
+                  agentMode
+                    ? 'Goal mode ON — plans several steps and asks before writing. Click to turn off.'
+                    : 'Goal mode — for open-ended jobs like "clean this sheet". Slower; asks before it writes.'
+                }
+                type="button"
+                aria-pressed={agentMode}
+              >
+                Goal
+              </button>
               <button
                 className="w-6 h-6 flex items-center justify-center text-text-muted hover:text-text-primary shrink-0 transition-colors"
                 onClick={() => fileInputRef.current?.click()}
@@ -783,7 +961,7 @@ export const ChatPanel = ({
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder="Ask AI or attach a document…"
+                placeholder={agentMode ? "Describe the job — e.g. clean this sheet…" : "Ask AI or attach a document…"}
                 rows={1}
                 className="flex-1 bg-transparent border-none outline-none resize-none text-[12px] leading-[20px] text-text-primary placeholder:text-text-muted max-h-[96px]"
               />
