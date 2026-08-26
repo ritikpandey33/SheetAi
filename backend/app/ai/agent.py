@@ -71,6 +71,10 @@ class WriteRecord(BaseModel):
     sql: str
     rows_affected: int
     batch_id: str
+    # DDL changes the SHAPE, not rows. DuckDB reports no count for ALTER, so
+    # quoting one ("1 row(s) affected" for a dropped column) is a number that
+    # means nothing — worse than saying nothing, because it looks measured.
+    is_schema_change: bool = False
 
 
 class PendingWrite(BaseModel):
@@ -79,6 +83,7 @@ class PendingWrite(BaseModel):
     purpose: str
     sql: str
     rows_affected: int
+    is_schema_change: bool = False
 
 
 class AgentReply(BaseModel):
@@ -125,6 +130,7 @@ class SheetDeps:
     # so without this every approved write pays for its count twice — a real
     # execute-and-rollback over the whole column each time.
     counted: dict[str, tuple[str, str, int]] = field(default_factory=dict)
+    schema_change: dict[str, bool] = field(default_factory=dict)
 
 
 agent = Agent(
@@ -146,7 +152,17 @@ agent = Agent(
         "So: never ask permission in prose. Do not write \"say Go and I'll run "
         "it\" or \"shall I proceed?\" — the user cannot approve a sentence, and "
         "it wastes a turn. If you have decided a change should happen, CALL "
-        "write_sql and let the approval step do its job.\n\n"
+        "write_sql and let the approval step do its job.\n"
+        "This is also why a BROAD goal (\"clean this sheet\") does not need a "
+        "menu of options. Investigate, then PROPOSE THE WHOLE PLAN — one "
+        "write_sql call per step. The user sees every step with its measured "
+        "count and unticks anything they disagree with. Offering a numbered "
+        "list of things you COULD do and waiting to be told is the failure "
+        "mode here: it hands the work back to the person who asked you to do "
+        "it. Propose; let them subtract.\n"
+        "The only thing you must not do is act on a value you cannot read "
+        "confidently — and the fix for that is a narrower WHERE clause, not an "
+        "unanswered question.\n\n"
         "RULES THAT MATTER\n"
         "- Reads go to the table `sheet` (typed). Writes go to `base_raw` "
         "(everything is text there — use TRY_CAST to compare numbers).\n"
@@ -158,6 +174,15 @@ agent = Agent(
         "\"2.0\".\n"
         "- Never guess. If a value does not clearly match what you expect, write "
         "the WHERE clause so it is skipped, and say how many you skipped.\n"
+        "- MATCHING CONTROL CHARACTERS: `LIKE '%\\r%'` does NOT match a carriage "
+        "return — it looks for a literal backslash followed by 'r', and matches "
+        "nothing. Use chr(13) / chr(10), e.g. "
+        "`WHERE x LIKE '%' || chr(10) || '%'`, or `regexp_matches(x, '[\\r\\n]')`. "
+        "A pattern that silently matches nothing makes you report a column as "
+        "clean when it is not — worse than finding nothing at all.\n"
+        "- If a query returns zero but the COLUMN PROFILE suggests otherwise, "
+        "distrust the query, not the profile: the profile is a full scan of "
+        "real values.\n"
         "- NEVER say a change has been made. The server reports what was written; "
         "if you claim it, you will be claiming something you cannot verify."
     ),
@@ -238,6 +263,7 @@ async def write_sql(ctx: RunContext[SheetDeps], purpose: str, sql: str) -> str:
         except Exception as e:                      # a bad statement must not kill the run
             return f"FAILED: {e}"
         ctx.deps.counted[call_id] = (statement, purpose, count)
+        ctx.deps.schema_change[call_id] = statement.lstrip()[:5].upper() == "ALTER"
 
     if not ctx.tool_call_approved:
         raise ApprovalRequired()
@@ -250,11 +276,17 @@ async def write_sql(ctx: RunContext[SheetDeps], purpose: str, sql: str) -> str:
     }])
     await ctx.deps.db.commit()
 
+    ddl = ctx.deps.schema_change.get(call_id, False)
     ctx.deps.committed.append(WriteRecord(
         purpose=purpose, sql=statement, rows_affected=count, batch_id=str(batch_id),
+        is_schema_change=ddl,
     ))
-    ctx.deps.executed_sql.append({"purpose": purpose, "sql": statement, "row_count": count})
-    return f"Committed: {purpose} — {count:,} row(s) affected."
+    ctx.deps.executed_sql.append({
+        "purpose": purpose, "sql": statement,
+        "row_count": None if ddl else count,
+    })
+    return ("Committed: " + purpose +
+            (" — schema changed." if ddl else f" — {count:,} row(s) affected."))
 
 
 # ── Running it ───────────────────────────────────────────────────────────────
@@ -268,6 +300,7 @@ def _pending(requests: DeferredToolRequests, deps: SheetDeps) -> list[PendingWri
         )
         out.append(PendingWrite(
             approval_id=call.tool_call_id, purpose=purpose, sql=sql, rows_affected=count,
+            is_schema_change=deps.schema_change.get(call.tool_call_id, False),
         ))
     return out
 

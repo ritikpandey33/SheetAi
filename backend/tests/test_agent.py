@@ -86,6 +86,7 @@ class _Deps:
     committed: list = field(default_factory=list)
     executed_sql: list = field(default_factory=list)
     counted: dict = field(default_factory=dict)
+    schema_change: dict = field(default_factory=dict)
 
 
 def test_read_sql_refuses_a_write():

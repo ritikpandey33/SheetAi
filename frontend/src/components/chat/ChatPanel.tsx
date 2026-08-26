@@ -50,6 +50,9 @@ interface PendingWrite {
   purpose: string;
   sql: string;
   rows_affected: number;
+  // DDL changes the sheet's SHAPE. DuckDB reports no count for it, so showing
+  // one ("1 row affected" for a dropped column) is a number that means nothing.
+  is_schema_change?: boolean;
 }
 
 /** A change that actually landed. Server-authored, like writeSummary. */
@@ -58,6 +61,7 @@ interface WriteRecord {
   sql: string;
   rows_affected: number;
   batch_id: string;
+  is_schema_change?: boolean;
 }
 
 interface ChatMsg {
@@ -378,7 +382,10 @@ export const ChatPanel = ({
     committed: d.committed ?? [],
     writeSummary: (d.committed ?? []).length
       ? `Done: ${d.committed.map((c: WriteRecord) =>
-          `${c.purpose} — ${c.rows_affected.toLocaleString()} row(s)`).join('; ')}. You can undo this.`
+          c.is_schema_change
+            ? c.purpose
+            : `${c.purpose} — ${c.rows_affected.toLocaleString()} row(s)`
+        ).join('; ')}. You can undo this.`
       : null,
   });
 
@@ -802,7 +809,9 @@ export const ChatPanel = ({
                               <span>
                                 <span className={skip ? 'line-through' : ''}>{p.purpose}</span>
                                 <span className="ml-1 font-semibold tabular-nums">
-                                  · {p.rows_affected.toLocaleString()} row(s)
+                                  {p.is_schema_change
+                                    ? '· changes the sheet’s columns'
+                                    : `· ${p.rows_affected.toLocaleString()} row(s)`}
                                 </span>
                                 <code className="block mt-0.5 text-[10px] text-text-muted whitespace-pre-wrap break-all">
                                   {p.sql}
