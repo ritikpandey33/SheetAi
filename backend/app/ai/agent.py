@@ -43,6 +43,7 @@ from pydantic_ai import (
     UsageLimits,
 )
 from pydantic_ai.messages import ModelMessagesTypeAdapter
+from pydantic_ai_harness.planning import Planning
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.projection import (
@@ -115,9 +116,17 @@ class AgentReply(BaseModel):
     )
 
 
+class PlanStep(BaseModel):
+    """One step of the model's own plan. Tracking, not intelligence — the model
+    writes this; the capability only gives it somewhere structured to keep it."""
+    content: str
+    status: str   # pending | in_progress | completed | cancelled
+
+
 class AgentTurn(BaseModel):
     """What the API layer returns. Contains no pydantic_ai types."""
     explanation: str
+    plan: list[PlanStep] = []
     committed: list[WriteRecord] = []
     pending: list[PendingWrite] = []
     executed_sql: list[dict] = []
@@ -152,10 +161,33 @@ class SheetDeps:
     schema_change: dict[str, bool] = field(default_factory=dict)
 
 
+# The plan the model keeps as it works.
+#
+# NOT a planner: the Harness docs are explicit that this is "model-maintained,
+# not algorithmic decomposition" — the model decides the steps, this just gives
+# it somewhere structured to write them and surfaces them to the UI.
+#
+# The 9-tool default is narrowed to 3. Every tool schema costs prompt tokens on
+# EVERY call in the loop, which is the tax that killed the 25-action write
+# vocabulary; subtasks and dependency ordering are not worth that for the 1-4
+# step runs we actually do. The plan itself rides an ephemeral tail behind a
+# cache point, so it does not invalidate the cached prefix.
+_planning = Planning(
+    enable_subtasks=False,
+    tools=["write_plan", "update_task_status", "read_plan"],
+    guidance=(
+        "Before proposing changes, write a short plan — one item per change you "
+        "intend to make. Mark each in_progress as you work on it and completed "
+        "once its write_sql call has been made. Keep it to the real steps; do "
+        "not add an item for thinking or for asking the user."
+    ),
+)
+
 agent = Agent(
     AGENT_MODEL,
     deps_type=SheetDeps,
     output_type=AgentReply,
+    capabilities=[_planning],
     instructions=(
         "You are SheetAI's agent. You work on ONE spreadsheet, through SQL.\n\n"
         "HOW YOU WORK\n"
@@ -181,7 +213,13 @@ agent = Agent(
         "it. Propose; let them subtract.\n"
         "The only thing you must not do is act on a value you cannot read "
         "confidently — and the fix for that is a narrower WHERE clause, not an "
-        "unanswered question.\n\n"
+        "unanswered question.\n"
+        "PROPOSE THE STEPS TOGETHER. Once you have measured everything, make "
+        "all the write_sql calls in the SAME turn rather than one, waiting, "
+        "then the next. The run pauses on the first one either way, so calling "
+        "them together is what lets the user see the whole plan at once and "
+        "tick off the parts they want — proposing one at a time makes them "
+        "approve four separate times for one job.\n\n"
         "RULES THAT MATTER\n"
         "- Two tables, and CHOOSING THE WRONG ONE WILL MAKE YOU REPORT A DIRTY "
         "COLUMN AS CLEAN:\n"
@@ -321,6 +359,50 @@ async def write_sql(ctx: RunContext[SheetDeps], purpose: str, sql: str) -> str:
 
 # ── Running it ───────────────────────────────────────────────────────────────
 
+def _plan(messages: list) -> list[PlanStep]:
+    """The model's current plan, read back out of its own tool calls.
+
+    Deliberately reconstructed from the message history rather than from the
+    plan store: the store is per-run and in-memory by default, while the
+    history is what we already hand the client and take back on resume. One
+    source of truth, and it survives the approval boundary for free.
+
+    `write_plan` replaces the whole list, so the LAST one wins; status changes
+    after it are then applied on top.
+    """
+    items: list[dict] = []
+    for m in messages:
+        for part in getattr(m, "parts", []):
+            if getattr(part, "part_kind", None) != "tool-call":
+                continue
+            args = part.args
+            if isinstance(args, str):
+                try:
+                    import json
+                    args = json.loads(args)
+                except ValueError:
+                    continue
+            if not isinstance(args, dict):
+                continue
+            if part.tool_name == "write_plan":
+                raw = args.get("items") or args.get("plan") or []
+                items = [dict(i) for i in raw if isinstance(i, dict)]
+            elif part.tool_name == "update_task_status" and items:
+                tid, status = args.get("task_id"), args.get("status")
+                for i, it in enumerate(items):
+                    if str(it.get("id", i + 1)) == str(tid):
+                        it["status"] = status or it.get("status")
+
+    return [
+        PlanStep(
+            content=str(i.get("content") or i.get("task") or ""),
+            status=str(i.get("status") or "pending"),
+        )
+        for i in items
+        if (i.get("content") or i.get("task"))
+    ]
+
+
 def _pending(requests: DeferredToolRequests, deps: SheetDeps) -> list[PendingWrite]:
     """Approval requests + the counts the tool already measured for them."""
     out: list[PendingWrite] = []
@@ -340,8 +422,10 @@ def _turn(result: Any, deps: SheetDeps) -> AgentTurn:
     the library travels past here."""
     output = result.output
     waiting = isinstance(output, DeferredToolRequests)
+    messages = result.all_messages()
     return AgentTurn(
         explanation=("" if waiting else output.explanation),
+        plan=_plan(messages),
         committed=list(deps.committed),
         pending=_pending(output, deps) if waiting else [],
         executed_sql=list(deps.executed_sql),
@@ -349,9 +433,7 @@ def _turn(result: Any, deps: SheetDeps) -> AgentTurn:
         # Messages are a tagged union, not plain models — they round-trip only
         # through the library's own adapter. This is the ONE pydantic_ai detail
         # that leaks into our type, and it leaks as plain JSON, not as a class.
-        conversation=ModelMessagesTypeAdapter.dump_python(
-            result.all_messages(), mode="json"
-        ),
+        conversation=ModelMessagesTypeAdapter.dump_python(messages, mode="json"),
         awaiting_approval=waiting,
     )
 
