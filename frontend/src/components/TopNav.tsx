@@ -45,9 +45,6 @@ export const TopNav = () => {
           >
             Sheet
           </button>
-          <NavLink to="/analytics" className={navLinkClasses}>
-            Analytics
-          </NavLink>
           <NavLink to="/" className={navLinkClasses} end>
             Dashboard
           </NavLink>

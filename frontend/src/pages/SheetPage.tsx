@@ -5,12 +5,7 @@ import { ChatPanel } from '../components/chat/ChatPanel';
 import { useProjectStore } from '../stores/projectStore';
 import { executeActions } from '../services/commandExecutor';
 import type { ActionItem, ExecutionResult } from '../services/commandExecutor';
-import {
-  getSheetContext,
-  getWorkbookSnapshot,
-  resetFacade,
-  onSheetMutation,
-} from '../services/univerAdapter';
+import { getSheetContext, resetFacade } from '../services/univerAdapter';
 import api from '../services/api';
 import {
   buildBaseSnapshot,
@@ -63,11 +58,6 @@ export const SheetPage = () => {
 
   const univerInstanceRef = useRef<Univer | null>(null);
   const sheetIdRef = useRef<string | null>(null);
-  const dirtyRef = useRef(false);
-  const savingRef = useRef(false);
-  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const disposeMutationRef = useRef<() => void>(() => {});
   // Set only for storage_mode="base_file" sheets; drives the windowed renderer.
   const baseMetaRef = useRef<{
     totalRows: number;
@@ -81,72 +71,10 @@ export const SheetPage = () => {
   const project = projects.find(p => p.id === projectId);
   const projectName = project ? project.name : 'Unknown Project';
 
-  // ── Unified save pipeline ─────────────────────────────────────────────────
-  // Every save (manual-edit debounce, AI action, retry, sheet-switch flush)
-  // goes through saveNow(), so the status indicator is always truthful and
-  // failures are never silent.
-
-  const saveNow = useCallback(async (): Promise<boolean> => {
-    const univer = univerInstanceRef.current;
-    const id = sheetIdRef.current;
-    if (!univer || !id) return false;
-
-    if (saveTimerRef.current) {
-      clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    if (savingRef.current) {
-      // A save is already in flight; the dirty flag makes it re-save after.
-      dirtyRef.current = true;
-      return false;
-    }
-
-    // Snapshot synchronously BEFORE any await — the Univer instance can be
-    // disposed right after a sheet switch triggers a flush.
-    const snapshot = getWorkbookSnapshot(univer);
-    if (!snapshot) return false;
-
-    savingRef.current = true;
-    dirtyRef.current = false;
-    setSaveStatus('saving');
-
-    try {
-      await api.patch(`/api/sheets/${id}`, { sheet_data: snapshot });
-      savingRef.current = false;
-      if (dirtyRef.current) {
-        // Edits arrived while saving — save again shortly.
-        setSaveStatus('unsaved');
-        saveTimerRef.current = setTimeout(() => { saveTimerRef.current = null; saveNow(); }, 800);
-      } else {
-        setSaveStatus('saved');
-      }
-      return true;
-    } catch (e) {
-      console.error('[SheetPage] Save failed:', e);
-      savingRef.current = false;
-      dirtyRef.current = true;
-      setSaveStatus('error');
-      // Auto-retry — a failed save must never be the last word.
-      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = setTimeout(() => { retryTimerRef.current = null; saveNow(); }, 5000);
-      return false;
-    }
-  }, []);
-
-  const scheduleSave = useCallback((delayMs = 1500) => {
-    dirtyRef.current = true;
-    setSaveStatus((s) => (s === 'saving' || s === 'error' ? s : 'unsaved'));
-    if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(() => {
-      saveTimerRef.current = null;
-      saveNow();
-    }, delayMs);
-  }, [saveNow]);
-
   // Warn before closing the tab with unsaved changes
   useEffect(() => {
     const handler = (e: BeforeUnloadEvent) => {
-      if (dirtyRef.current || savingRef.current || windowedRef.current?.hasPendingEdits()) {
+      if (windowedRef.current?.hasPendingEdits()) {
         e.preventDefault();
         e.returnValue = '';
       }
@@ -158,11 +86,8 @@ export const SheetPage = () => {
   // Dispose the mutation listener + timers on unmount
   useEffect(() => {
     return () => {
-      disposeMutationRef.current();
       windowedRef.current?.dispose();
       windowedRef.current = null;
-      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
     };
   }, []);
 
@@ -176,11 +101,10 @@ export const SheetPage = () => {
       const response = await api.get(`/api/sheets/${sheetId}`);
       setSheetName(response.data.name);
 
-      if (response.data.storage_mode === 'base_file') {
-        // ── Base-file sheet: values live in a columnar file, not in a
-        // document. Declare the full row count so the scrollbar is real, but
-        // only populate a first window; WindowedSheetController streams the
-        // rest as the viewport moves.
+      // Values live in a columnar base file, not a document. Declare the full
+      // row count so the scrollbar is real, but only populate a first window;
+      // WindowedSheetController streams the rest as the viewport moves.
+      {
         const first = await fetchRows(sheetId, 0, 2000);
         // Headers + total come from the WINDOW (delta-aware): a dropped/renamed
         // column or a delete is reflected there, unlike the static base_*.
@@ -197,9 +121,6 @@ export const SheetPage = () => {
         setSheetData(
           buildBaseSnapshot(response.data.name || 'Sheet', columns, totalRows, first)
         );
-      } else {
-        baseMetaRef.current = null;
-        setSheetData(response.data.sheet_data);
       }
 
       setError(null);
@@ -212,37 +133,11 @@ export const SheetPage = () => {
 
   useEffect(() => {
     sheetIdRef.current = sheetId ?? null;
-    dirtyRef.current = false;
     fetchSheet();
     // Reset facade when switching sheets
     resetFacade();
 
-    return () => {
-      // Leaving this sheet — flush any pending edits before the instance is
-      // torn down. saveNow() snapshots synchronously, so this is safe even
-      // though the PATCH completes after cleanup.
-      if (dirtyRef.current) {
-        saveNow();
-      }
-    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sheetId]);
-
-  // Called after undo restore — silently updates sheet data IN PLACE.
-  // Does NOT set sheetData to null so ChatPanel stays mounted (chat preserved).
-  // The restore endpoint returns the restored state, so the common path needs
-  // no refetch; the GET remains as fallback only.
-  const handleSheetRestore = useCallback(async (restoredData?: any) => {
-    if (!sheetId) return;
-    try {
-      const data = restoredData ?? (await api.get(`/api/sheets/${sheetId}`)).data.sheet_data;
-      dirtyRef.current = false; // the restored DB state IS the saved state
-      setSheetData(data);  // in-place update, no unmount
-      setSaveStatus('saved');
-      resetFacade();
-    } catch (err: any) {
-      console.error('[SheetPage] Restore re-fetch failed:', err);
-    }
   }, [sheetId]);
 
   // A base-file sheet's data changed (AI write) or was undone. Refresh the
@@ -301,33 +196,26 @@ export const SheetPage = () => {
     }
   }, []);
 
-  // Callback when Univer is ready — also (re)attach the mutation listener so
-  // MANUAL edits (typing, toolbar formatting, undo/redo) autosave. Previously
-  // only AI actions saved; typed edits were lost on refresh.
+  // Callback when Univer is ready — mount the windowed renderer. Manual edits
+  // are captured and written as DELTAS (flushBaseEdits); there is no
+  // whole-document autosave, because saving a snapshot here would overwrite
+  // truth with the ~2k-row window currently painted.
   const handleUniverReady = useCallback((univer: Univer) => {
     univerInstanceRef.current = univer;
-    disposeMutationRef.current();
     windowedRef.current?.dispose();
     windowedRef.current = null;
 
     const meta = baseMetaRef.current;
-    if (meta && sheetId) {
-      // Base-file sheets get the WINDOWED writer, never the whole-document
-      // autosave: PATCHing a snapshot here would overwrite truth with a ~2k-row
-      // window of it. Manual edits become deltas instead (see flushBaseEdits).
-      const controller = new WindowedSheetController(
-        univer, sheetId, meta.totalRows, meta.colCount, meta.columns, meta.loaded
-      );
-      controller.attach();
-      controller.attachEditCapture(flushBaseEdits);
-      windowedRef.current = controller;
-      console.log('[SheetPage] Windowed renderer attached (base_file, edits → deltas)');
-      return;
-    }
+    if (!meta || !sheetId) return;
 
-    disposeMutationRef.current = onSheetMutation(univer, () => scheduleSave());
-    console.log('[SheetPage] Univer instance ready (mutation autosave attached)');
-  }, [scheduleSave, sheetId, flushBaseEdits]);
+    const controller = new WindowedSheetController(
+      univer, sheetId, meta.totalRows, meta.colCount, meta.columns, meta.loaded
+    );
+    controller.attach();
+    controller.attachEditCapture(flushBaseEdits);
+    windowedRef.current = controller;
+    console.log('[SheetPage] Windowed renderer attached (edits → deltas)');
+  }, [sheetId, flushBaseEdits]);
 
   // Get sheet context for GPT — reads from LIVE Univer state via Facade API
   const handleGetSheetContext = useCallback(() => {
@@ -340,17 +228,11 @@ export const SheetPage = () => {
     return getSheetContext(univerInstanceRef.current);
   }, []);
 
-  // Flush pending autosaves before a chat message is sent, so the backend's
-  // read_range/aggregate tools operate on CURRENT data, not a stale copy.
-  // Bounded wait: chat must never hang on a stuck save.
+  // Flush pending manual edits before a chat message is sent, so run_sql reads
+  // CURRENT data rather than a stale copy. Bounded: chat must never hang.
   const flushPendingSaves = useCallback(async () => {
-    for (let i = 0; i < 20 && savingRef.current; i++) {
-      await new Promise((r) => setTimeout(r, 250));
-    }
-    if (dirtyRef.current || saveTimerRef.current) {
-      await saveNow();
-    }
-  }, [saveNow]);
+    await windowedRef.current?.flushPendingEdits();
+  }, []);
 
   // Execute AI actions on Univer, save, and return the REAL result so the
   // chat can render honest per-action chips instead of trusting the AI's
@@ -359,20 +241,13 @@ export const SheetPage = () => {
     async (actions: ActionItem[]): Promise<{ result: ExecutionResult; saved: boolean } | null> => {
       if (!univerInstanceRef.current || !sheetIdRef.current) return null;
 
+      // Only FORMATTING reaches the client now — data changes are SQL and are
+      // already committed as deltas server-side before this runs.
       const result = executeActions(univerInstanceRef.current, actions);
       console.log('[SheetPage] Execution result:', result);
-
-      let saved = false;
-      if (result.succeeded > 0) {
-        saved = await saveNow();
-      } else if (result.total > 0) {
-        // Every action failed — nothing changed, so do NOT autosave a
-        // phantom "success" over the previous state.
-        console.warn('[SheetPage] All actions failed — skipping autosave');
-      }
-      return { result, saved };
+      return { result, saved: result.succeeded > 0 };
     },
-    [saveNow]
+    []
   );
 
   // ── Save status indicator ────────────────────────────────────────────────
@@ -442,7 +317,6 @@ export const SheetPage = () => {
             getSheetContext={handleGetSheetContext}
             onBeforeSend={flushPendingSaves}
             onActionsReceived={handleActionsReceived}
-            onSheetRestore={handleSheetRestore}
             onDataChanged={handleBaseDataChanged}
           />
         )}

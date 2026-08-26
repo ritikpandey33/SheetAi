@@ -50,7 +50,6 @@ interface ChatMsg {
   plan?: string[]; // model's checklist for mutating/multi-step turns
   chips?: Chip[];
   sql?: ExecutedQuery[]; // queries run to answer this turn
-  versionId?: string | null;
   // base-file sheet data changed via delta this turn (undo via /sheets/{id}/undo)
   dataChanged?: boolean;
   // SERVER-authored outcome of the writes ("Done: …"). Rendered as its own
@@ -78,9 +77,6 @@ interface ChatPanelProps {
   onActionsReceived: (
     actions: ActionItem[]
   ) => Promise<{ result: ExecutionResult; saved: boolean } | null>;
-  // Called after undo/redo so the sheet reloads; receives the restored
-  // state directly when the server provided it (skips a refetch)
-  onSheetRestore?: (restoredData?: any) => void;
   // Called after a base-file sheet's data changed (AI write) or was undone, so
   // the windowed renderer refetches. No payload — it re-reads from the server.
   onDataChanged?: () => void;
@@ -106,7 +102,6 @@ export const ChatPanel = ({
   getSheetContext,
   onBeforeSend,
   onActionsReceived,
-  onSheetRestore,
   onDataChanged,
 }: ChatPanelProps) => {
   const [messages, setMessages] = useState<ChatMsg[]>([]);
@@ -116,8 +111,8 @@ export const ChatPanel = ({
   const [attachedFiles, setAttachedFiles] = useState<File[]>([]);
   const [showHistory, setShowHistory] = useState(false);
   const [hasEarlier, setHasEarlier] = useState(false);
-  // messageId → redo_version_id (restore point saved by the backend during
-  // undo). Presence in the map = "this message's change is currently undone".
+  // Messages whose change has been undone. Value is unused — presence in the
+  // map is the whole signal.
   const [undoneIds, setUndoneIds] = useState<Map<string, string | null>>(new Map());
   const [undoingId, setUndoingId] = useState<string | null>(null);
   // Document context attached to THIS conversation (persisted per-session)
@@ -176,7 +171,6 @@ export const ChatPanel = ({
                   : a.result?.detail ?? undefined,
             }))
           : undefined,
-      versionId: m.version_id ?? null,
       restored: true,
     }));
 
@@ -317,32 +311,10 @@ export const ChatPanel = ({
     if (files.length > 0) setAttachedFiles((prev) => [...prev, ...files].slice(0, MAX_FILES));
   }, []);
 
-  // ── Undo / redo ───────────────────────────────────────────────────────────
-  // Undo restores the pre-change snapshot; the backend saves the CURRENT
-  // state first and returns its id, so the undo itself can be undone.
-  const handleUndo = useCallback(async (msg: ChatMsg) => {
-    if (!msg.versionId) return;
-    setUndoingId(msg.id);
-    try {
-      const res = await api.post(`/api/sheets/${sheetId}/restore`, { version_id: msg.versionId });
-      const redoId: string | null = res.data?.redo_version_id ?? null;
-      setUndoneIds((prev) => new Map(prev).set(msg.id, redoId));
-      onSheetRestore?.(res.data?.sheet_data);
-    } catch (err: any) {
-      console.error('[ChatPanel] Undo failed:', err);
-      setMessages((prev) => [...prev, {
-        id: crypto.randomUUID(),
-        role: 'assistant',
-        content: `Undo failed: ${err.response?.data?.detail || err.message}`,
-        isError: true,
-      }]);
-    } finally {
-      setUndoingId(null);
-    }
-  }, [sheetId, onSheetRestore]);
-
-  // Undo a base-file DATA change (delta revert). Distinct from version restore:
-  // base sheets have no sheet_data snapshots — undo drops the last delta batch.
+  // ── Undo ──────────────────────────────────────────────────────────────────
+  // Undo a DATA change: drop the last delta batch. Truth is base + remaining
+  // deltas, so this exactly restores the prior state — there is no snapshot to
+  // restore from, and none is needed.
   const handleBaseUndo = useCallback(async (msg: ChatMsg) => {
     setUndoingId(msg.id);
     try {
@@ -361,25 +333,6 @@ export const ChatPanel = ({
       setUndoingId(null);
     }
   }, [sheetId, onDataChanged]);
-
-  const handleRedo = useCallback(async (msg: ChatMsg) => {
-    const redoId = undoneIds.get(msg.id);
-    if (!redoId) return;
-    setUndoingId(msg.id);
-    try {
-      const res = await api.post(`/api/sheets/${sheetId}/restore`, { version_id: redoId });
-      setUndoneIds((prev) => {
-        const next = new Map(prev);
-        next.delete(msg.id); // back to the applied state → Undo available again
-        return next;
-      });
-      onSheetRestore?.(res.data?.sheet_data);
-    } catch (err: any) {
-      console.error('[ChatPanel] Redo failed:', err);
-    } finally {
-      setUndoingId(null);
-    }
-  }, [sheetId, undoneIds, onSheetRestore]);
 
   // ── Send ──────────────────────────────────────────────────────────────────
   const handleSend = useCallback(async () => {
@@ -458,7 +411,6 @@ export const ChatPanel = ({
         explanation,
         actions,
         dropped_actions,
-        version_id,
         plan,
         executed_sql,
         data_changed,
@@ -531,7 +483,6 @@ export const ChatPanel = ({
         chips: chips.length > 0 ? chips : undefined,
         sql: Array.isArray(executed_sql) && executed_sql.length > 0 ? executed_sql : undefined,
         // Undo only when something actually changed
-        versionId: anySucceeded ? version_id ?? null : null,
         dataChanged: !!data_changed,
         writeSummary: write_summary ?? null,
         saveWarning,
@@ -742,35 +693,6 @@ export const ChatPanel = ({
                     </div>
                   )}
 
-                  {/* Undo/redo — only on turns where something actually changed */}
-                  {msg.versionId && (
-                    <div className="flex items-center gap-2 mt-0.5">
-                      <button
-                        className="text-[10.5px] text-text-muted hover:text-text-primary disabled:opacity-50 transition-colors"
-                        onClick={() => handleUndo(msg)}
-                        disabled={undoingId === msg.id || undoneIds.has(msg.id)}
-                        title="Restore the sheet to before this change"
-                        type="button"
-                      >
-                        {undoneIds.has(msg.id)
-                          ? '✓ Restored'
-                          : undoingId === msg.id
-                            ? 'Restoring…'
-                            : '↩ Undo this change'}
-                      </button>
-                      {undoneIds.get(msg.id) && (
-                        <button
-                          className="text-[10.5px] text-text-muted hover:text-text-primary disabled:opacity-50 transition-colors"
-                          onClick={() => handleRedo(msg)}
-                          disabled={undoingId === msg.id}
-                          title="Undo the undo — bring the change back"
-                          type="button"
-                        >
-                          ↺ Redo
-                        </button>
-                      )}
-                    </div>
-                  )}
                 </div>
               )
             )}

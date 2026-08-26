@@ -77,6 +77,24 @@ export async function fetchRows(
  * populating cellData is what costs time — keeping them separate is the whole
  * trick.
  */
+/**
+ * The cell TYPE TAG for a value from the base file.
+ *
+ * Every paint path must use this. Univer infers a type when `t` is missing —
+ * it read the string "2.0" as the number 2 — so an untagged repaint silently
+ * disagreed with the tagged initial load: the same column rendered left-aligned
+ * on load and right-aligned after any refresh, and a write that genuinely
+ * changed "2" to "2.0" looked identical to its own undo.
+ *
+ * The base file is all-VARCHAR, so values arrive as strings and are tagged as
+ * text. Typing is a READ-TIME interpretation (the `sheet` view), never a
+ * property of what is stored. See the "explicit cell type tags" scar.
+ */
+function cellTag(v: unknown): 1 | 2 {
+  return typeof v === 'number' ? 2 : 1;
+}
+
+
 export function buildBaseSnapshot(
   name: string,
   columns: string[],
@@ -98,8 +116,7 @@ export function buildBaseSnapshot(
     const o: Record<string, any> = {};
     row.forEach((v, c) => {
       if (v === null || v === '') return;
-      const num = typeof v === 'number';
-      o[String(c)] = { v, t: num ? 2 : 1 };
+      o[String(c)] = { v, t: cellTag(v) };
     });
     cellData[String(i + 1)] = o;
   });
@@ -141,6 +158,8 @@ export class WindowedSheetController {
   private rowidAt = new Map<number, number>();
   private disposer: (() => void) | null = null;
   private editDisposer: (() => void) | null = null;
+  /** Set by attachEditCapture — forces the edit debounce open. */
+  private forceFlush: (() => Promise<void>) | null = null;
   private fillTimer: ReturnType<typeof setTimeout> | null = null;
   private clearQueue: Array<[number, number]> = [];
   private busy = false;
@@ -196,10 +215,15 @@ export class WindowedSheetController {
 
   private writeRows(startRow: number, rows: SheetRow[], rowids?: number[]) {
     if (!rows.length) return;
+    // Tagged, exactly like the initial snapshot. Passing bare strings here let
+    // Univer re-infer the type on every refresh — see cellTag().
     const values = rows.map((r) => {
-      const out: any[] = new Array(this.colCount).fill('');
+      const out: any[] = new Array(this.colCount).fill(null).map(() => ({ v: '', t: 1 }));
       r.forEach((v, i) => {
-        if (i < this.colCount) out[i] = v === null ? '' : v;
+        if (i < this.colCount) {
+          const val = v === null ? '' : v;
+          out[i] = { v: val, t: cellTag(val) };
+        }
       });
       return out;
     });
@@ -212,7 +236,10 @@ export class WindowedSheetController {
 
   private clearRows(a: number, b: number) {
     if (b <= a) return;
-    const empty = Array.from({ length: b - a }, () => new Array(this.colCount).fill(''));
+    // Tagged like every other paint path — an untagged cell is one Univer
+    // gets to reinterpret later.
+    const empty = Array.from({ length: b - a }, () =>
+      new Array(this.colCount).fill(null).map(() => ({ v: '', t: 1 })));
     this.mute(() =>
       this.sheet()?.getRange(a, 0, b - a, this.colCount)?.setValues(empty as any)
     );
@@ -244,8 +271,10 @@ export class WindowedSheetController {
    *  column's old header disappears. */
   private writeHeader(cols: string[]) {
     const width = Math.max(cols.length, this.colCount);
-    const rowVals = new Array(width).fill('');
-    cols.forEach((h, i) => { rowVals[i] = h; });
+    // Headers are ALWAYS text, even when they look numeric — a column called
+    // "2024" must not right-align as a number.
+    const rowVals: any[] = new Array(width).fill(null).map(() => ({ v: '', t: 1 }));
+    cols.forEach((h, i) => { rowVals[i] = { v: h, t: 1 }; });
     this.mute(() =>
       this.sheet()?.getRange(0, 0, 1, width)?.setValues([rowVals] as any)
     );
@@ -474,6 +503,13 @@ export class WindowedSheetController {
       this.pendingEdits = pending.size;
     };
 
+    // Chat must read CURRENT data, so a send has to be able to force the
+    // debounce open rather than racing it.
+    this.forceFlush = async () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      await flush();
+    };
+
     const disposable = facade.onCommandExecuted?.((command: any) => {
       if (command?.id !== 'sheet.mutation.set-range-values') return;
       if (this.muted > 0) return;  // our own repaint, not a user edit
@@ -515,6 +551,17 @@ export class WindowedSheetController {
   /** True if edits are queued or in flight — used to warn before navigating away. */
   hasPendingEdits(): boolean {
     return this.pendingEdits > 0;
+  }
+
+  /**
+   * Write any debounced manual edits NOW and wait for them.
+   *
+   * Called before a chat message is sent: run_sql reads the server's committed
+   * state, so an edit still sitting in the 700 ms debounce would be invisible
+   * to the AI and it would answer from stale data.
+   */
+  async flushPendingEdits(): Promise<void> {
+    await this.forceFlush?.();
   }
 
   dispose() {

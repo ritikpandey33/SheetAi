@@ -363,21 +363,6 @@ export function executeAction(
     const dataStart = headerRowIdx + 1;
 
     switch (actionName) {
-      case 'set_cell': {
-        const { cell, value } = params;
-        const ref = parseCellRef(cell);
-        sheet.getRange(ref.row, ref.col)?.setValue(value);
-        return true;
-      }
-
-      case 'set_range': {
-        const { range: rangeStr, values } = params;
-        const r = parseRange(rangeStr);
-        sheet.getRange(r.startRow, r.startCol, r.endRow - r.startRow + 1, r.endCol - r.startCol + 1)
-          ?.setValues(values);
-        return true;
-      }
-
       case 'insert_row': {
         // index = 0-based position where the new row(s) APPEAR; the row
         // currently at that index shifts down. (insertRowAfter placed the
@@ -390,12 +375,6 @@ export function executeAction(
         return true;
       }
 
-      case 'delete_row': {
-        const { index, count } = params;
-        sheet.deleteRows(index, count);
-        return true;
-      }
-
       case 'insert_column': {
         // Same exact-position semantics as insert_row (see above)
         const { index, count } = params;
@@ -405,32 +384,10 @@ export function executeAction(
         return true;
       }
 
-      case 'delete_column': {
-        const { index, count } = params;
-        sheet.deleteColumns(index, count);
-        return true;
-      }
-
-      case 'rename_header': {
-        const { index, value } = params;
-        sheet.getRange(headerRowIdx, index)?.setValue(value);
-        return true;
-      }
-
       case 'apply_formula': {
         const { cell, formula } = params;
         const ref = parseCellRef(cell);
         sheet.getRange(ref.row, ref.col)?.setValue({ f: formula });
-        return true;
-      }
-
-      case 'clear_range': {
-        const { range: rangeStr } = params;
-        const r = parseRange(rangeStr);
-        const rows = r.endRow - r.startRow + 1;
-        const cols = r.endCol - r.startCol + 1;
-        const emptyValues = Array(rows).fill(null).map(() => Array(cols).fill(''));
-        sheet.getRange(r.startRow, r.startCol, rows, cols)?.setValues(emptyValues);
         return true;
       }
 
@@ -460,50 +417,6 @@ export function executeAction(
       // ── Tier 2: Bulk conditional operations ───────────────────────
       // These iterate ALL rows locally — GPT only names the intent.
 
-      case 'delete_rows_where': {
-        const { column, operator, value } = params;
-        const colIdx = findColumnIndex(getCellVal, maxCol, column, headerRowIdx);
-        if (colIdx === -1) {
-          console.error(`[univerAdapter] Column '${column}' not found`);
-          return false;
-        }
-        // Collect matches over the FULL extent, then delete CONTIGUOUS RUNS
-        // bottom-up — one deleteRows command per run instead of per row.
-        const matched: number[] = [];
-        for (let r = dataStart; r <= maxRow; r++) {
-          if (matchesCondition(getCellVal(r, colIdx), operator, value)) matched.push(r);
-        }
-        const runs = groupContiguous(matched);
-        for (let i = runs.length - 1; i >= 0; i--) {
-          sheet.deleteRows(runs[i].start, runs[i].count);
-        }
-        setDetail(`${matched.length} row(s) deleted`);
-        console.log(`[univerAdapter] delete_rows_where: deleted ${matched.length} rows in ${runs.length} range(s)`);
-        return true;
-      }
-
-      case 'set_cells_where': {
-        const { column, operator, value, target_column, new_value } = params;
-        const condColIdx = findColumnIndex(getCellVal, maxCol, column, headerRowIdx);
-        const targetColIdx = findColumnIndex(getCellVal, maxCol, target_column, headerRowIdx);
-        if (condColIdx === -1 || targetColIdx === -1) {
-          console.error(`[univerAdapter] Column not found: cond='${column}' target='${target_column}'`);
-          return false;
-        }
-        const matchedRows: number[] = [];
-        for (let r = dataStart; r <= maxRow; r++) {
-          if (matchesCondition(getCellVal(r, condColIdx), operator, value)) matchedRows.push(r);
-        }
-        // One setValues per contiguous run — never touches unmatched cells
-        for (const run of groupContiguous(matchedRows)) {
-          sheet.getRange(run.start, targetColIdx, run.count, 1)
-            ?.setValues(Array.from({ length: run.count }, () => [new_value]));
-        }
-        setDetail(`${matchedRows.length} cell(s) updated`);
-        console.log(`[univerAdapter] set_cells_where: updated ${matchedRows.length} cells`);
-        return true;
-      }
-
       case 'highlight_rows_where': {
         const { column, operator: op3, value: val3 } = params;
         const colIdx3 = findColumnIndex(getCellVal, maxCol, column, headerRowIdx);
@@ -529,77 +442,6 @@ export function executeAction(
         }
         setDetail(`${hlRows.length} row(s) highlighted`);
         console.log(`[univerAdapter] highlight_rows_where: matched ${hlRows.length} rows`);
-        return true;
-      }
-
-      case 'clear_rows_where': {
-        const { column, operator: op4, value: val4 } = params;
-        const colIdx4 = findColumnIndex(getCellVal, maxCol, column, headerRowIdx);
-        if (colIdx4 === -1) return false;
-        const clearRows: number[] = [];
-        for (let r = dataStart; r <= maxRow; r++) {
-          if (matchesCondition(getCellVal(r, colIdx4), op4, val4)) clearRows.push(r);
-        }
-        // One empty-grid setValues per contiguous run (was per-cell)
-        for (const run of groupContiguous(clearRows)) {
-          sheet.getRange(run.start, 0, run.count, maxCol + 1)?.setValues(
-            Array.from({ length: run.count }, () => Array(maxCol + 1).fill(''))
-          );
-        }
-        setDetail(`${clearRows.length} row(s) cleared`);
-        console.log(`[univerAdapter] clear_rows_where: cleared ${clearRows.length} rows`);
-        return true;
-      }
-
-      case 'delete_columns_where': {
-        const { header_names } = params;
-        if (!Array.isArray(header_names) || header_names.length === 0) {
-          console.error('[univerAdapter] delete_columns_where: header_names must be a non-empty array');
-          return false;
-        }
-        const indicesToDelete: number[] = [];
-        for (let c = 0; c <= maxCol; c++) {
-          const headerStr = getCellVal(headerRowIdx, c);
-          if (headerStr === '') continue;
-          if (header_names.some((name: string) => name.trim().toLowerCase() === headerStr.toLowerCase())) {
-            indicesToDelete.push(c);
-          }
-        }
-        if (indicesToDelete.length === 0) {
-          console.warn(`[univerAdapter] delete_columns_where: no columns matched: ${header_names}`);
-          return false;
-        }
-        const sortedDesc = [...indicesToDelete].sort((a, b) => b - a);
-        for (const colIdx of sortedDesc) {
-          sheet.deleteColumns(colIdx, 1);
-        }
-        setDetail(`${sortedDesc.length} column(s) deleted`);
-        console.log(`[univerAdapter] delete_columns_where: deleted ${sortedDesc.length} cols: ${header_names}`);
-        return true;
-      }
-
-      case 'delete_empty_columns': {
-        // A column is "empty" if its header cell (row 0) is blank; only
-        // columns left of the last named header are candidates.
-        const emptyColIndices: number[] = [];
-        let lastHeaderCol = -1;
-        for (let c = 0; c <= maxCol; c++) {
-          if (getCellVal(headerRowIdx, c) === '') emptyColIndices.push(c);
-          else lastHeaderCol = c;
-        }
-        const toDelete = emptyColIndices.filter(c => c < lastHeaderCol);
-        if (toDelete.length === 0) {
-          setDetail('no headerless columns found — nothing deleted');
-          console.log('[univerAdapter] delete_empty_columns: no empty columns found');
-          return true;
-        }
-        // Delete right-to-left
-        const sorted = [...toDelete].sort((a, b) => b - a);
-        for (const colIdx of sorted) {
-          sheet.deleteColumns(colIdx, 1);
-        }
-        setDetail(`${sorted.length} headerless column(s) deleted`);
-        console.log(`[univerAdapter] delete_empty_columns: deleted ${sorted.length} empty columns`);
         return true;
       }
 
@@ -658,43 +500,6 @@ export function executeAction(
         return true;
       }
 
-      case 'remove_duplicates': {
-        // No facade function exists for this — composed from the snapshot:
-        // key rows by the selected columns (all columns when unspecified),
-        // keep the first occurrence, delete the rest bottom-up.
-        const { columns } = params;
-        let keyCols: number[];
-        if (Array.isArray(columns) && columns.length > 0) {
-          keyCols = columns.map((name: string) => findColumnIndex(getCellVal, maxCol, name, headerRowIdx));
-          if (keyCols.some((c) => c === -1)) {
-            console.error(`[univerAdapter] remove_duplicates: column not found in ${columns}`);
-            return false;
-          }
-        } else {
-          keyCols = Array.from({ length: maxCol + 1 }, (_, c) => c);
-        }
-        const seen = new Set<string>();
-        const dupRows: number[] = [];
-        for (let r = dataStart; r <= maxRow; r++) {
-          const vals = keyCols.map((c) => getCellVal(r, c).toLowerCase());
-          if (vals.every((v) => v === '')) continue; // ignore fully-empty rows
-          const key = vals.join(''); // separator that can't appear in cell text
-          if (seen.has(key)) dupRows.push(r);
-          else seen.add(key);
-        }
-        const dupRuns = groupContiguous(dupRows);
-        for (let i = dupRuns.length - 1; i >= 0; i--) {
-          sheet.deleteRows(dupRuns[i].start, dupRuns[i].count);
-        }
-        setDetail(
-          dupRows.length === 0
-            ? 'no duplicate rows found — nothing removed'
-            : `${dupRows.length} duplicate row(s) removed`
-        );
-        console.log(`[univerAdapter] remove_duplicates: removed ${dupRows.length} duplicate rows`);
-        return true;
-      }
-
       case 'format_cells': {
         const { range: rangeStr } = params;
         if (!rangeStr) {
@@ -741,34 +546,6 @@ export function executeAction(
         else if (direction === 'vertical') fr.mergeVertically();
         else fr.merge();
         console.log(`[univerAdapter] merge_cells: merged ${rangeStr}${direction ? ` (${direction})` : ''}`);
-        return true;
-      }
-
-      case 'append_rows': {
-        const { rows } = params;
-        if (!Array.isArray(rows) || rows.length === 0) {
-          console.warn('[univerAdapter] append_rows: no rows provided');
-          return true;
-        }
-
-        // Append after the last row containing ANY data (not just column A —
-        // the old column-A scan could overwrite rows that were blank in A but
-        // populated elsewhere). Minimum row 1 so headers are never overwritten.
-        const nextRow = Math.max(maxRow + 1, dataStart);
-
-        // Write all rows in a single bulk setValues call
-        const numRows = rows.length;
-        const numCols = Math.max(...rows.map((r: any[]) => r.length));
-        // Pad all rows to same width so setValues doesn't complain
-        const paddedRows = rows.map((r: any[]) => {
-          const padded = [...r];
-          while (padded.length < numCols) padded.push('');
-          return padded;
-        });
-
-        sheet.getRange(nextRow, 0, numRows, numCols)?.setValues(paddedRows);
-        setDetail(`${numRows} row(s) added starting at sheet row ${nextRow + 1}`);
-        console.log(`[univerAdapter] append_rows: wrote ${numRows} rows starting at row ${nextRow}`);
         return true;
       }
 
