@@ -15,6 +15,7 @@ from app.db.models import User, Project, File, Sheet
 from app.files.parsers import parse_pdf_to_markdown, parse_file_bytes_to_markdown
 from app.files.sheet_builder import detect_tables, create_multi_sheet_snapshot
 from app.files.ingest import ingest_csv_to_base, base_file_key
+from app.files.base_sheet import base_from_univer
 from app.files.base_store import get_base_file_store
 
 router = APIRouter()
@@ -222,17 +223,20 @@ async def import_sheet(
         db.add(new_file)
         await db.flush()
 
-        first_key = order[0] if order and order[0] in sheets else next(iter(sheets))
-        first_sheet = sheets[first_key] or {}
         base_name = request.filename.rsplit(".", 1)[0] or request.filename
+        sheet_id = uuid.uuid4()
+        base = await base_from_univer(sheet_id, request.sheet_data)
         new_sheet = Sheet(
+            id=sheet_id,
             file_id=new_file.id,
             project_id=project.id,
             user_id=current_user.id,
             name=base_name,
-            sheet_data=request.sheet_data,
-            row_count=first_sheet.get("rowCount", 100),
-            col_count=first_sheet.get("columnCount", 26),
+            base_file_url=base["base_file_url"],
+            base_row_count=base["row_count"],
+            base_col_schema=base["columns"],
+            row_count=base["row_count"],
+            col_count=len(base["columns"]),
         )
         db.add(new_sheet)
         await db.commit()
@@ -316,8 +320,6 @@ async def import_base(
                 project_id=project.id,
                 user_id=current_user.id,
                 name=base_name,
-                sheet_data=None,           # base-file sheets carry no blob
-                storage_mode="base_file",
                 base_file_url=base_url,
                 base_row_count=info["row_count"],
                 base_col_schema=info["columns"],
@@ -380,19 +382,23 @@ async def create_sheets_from_selection(
             selected_indices=request.selected_indices,
         )
 
-        # Get first sheet info for row/col count
-        first_sheet_key = univer_json["sheetOrder"][0]
-        first_sheet = univer_json["sheets"][first_sheet_key]
+        # Extracted tables become a base file like every other sheet, so the
+        # AI can query and edit them with SQL. Only the FIRST selected table
+        # becomes the sheet's data — a base file is one table, by definition.
+        sheet_id = uuid.uuid4()
+        base = await base_from_univer(sheet_id, univer_json)
 
-        # Create Sheet record
         new_sheet = Sheet(
+            id=sheet_id,
             file_id=file_id,
             project_id=db_file.project_id,
             user_id=current_user.id,
             name=db_file.original_filename.replace(".pdf", ""),
-            sheet_data=univer_json,
-            row_count=first_sheet["rowCount"],
-            col_count=first_sheet["columnCount"],
+            base_file_url=base["base_file_url"],
+            base_row_count=base["row_count"],
+            base_col_schema=base["columns"],
+            row_count=base["row_count"],
+            col_count=len(base["columns"]),
         )
         db.add(new_sheet)
 

@@ -12,7 +12,6 @@ forward advance, undo (version going backwards), and an unbridgeable gap.
 """
 import pytest
 
-from app.ai.sheet_writes import compute_write
 from app.ai.projection import get_base_projection
 from app.files import base_reader
 from app.files.base_reader import read_window
@@ -44,12 +43,11 @@ def base(tmp_path, monkeypatch):
 
 def delete_vendor(base, deltas, vendor, seq):
     """Compute a delete of one vendor, returned as an appended delta."""
-    url, headers = base
-    con, columns, _ = get_base_projection(url, headers, f"S{seq}", deltas)
-    entries, _ = compute_write(con, columns, "delete_rows_where", {
-        "column": "Vendor", "operator": "equals", "value": vendor,
-    })
-    return [{"seq": seq, "op": e["op"], "payload": e["payload"]} for e in entries]
+    return [{
+        "seq": seq,
+        "op": "sql",
+        "payload": {"sql": f"""DELETE FROM base_raw WHERE "Vendor" = '{vendor}'"""},
+    }]
 
 
 def vendors(url, deltas):

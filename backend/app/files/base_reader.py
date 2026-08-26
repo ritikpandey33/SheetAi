@@ -7,7 +7,7 @@ get right, both learned the hard way:
 
   1. **Apply the deltas.** Truth = base + deltas. Reading the raw Parquet alone
      shows pre-edit data — the grid would ignore every delete/update. So we
-     build a `data` table from the base, replay the deltas onto it (reusing the
+     build a `base_raw` table from the base, replay the deltas onto it (reusing the
      projection's apply logic), and read from that.
 
   2. **Address by DISPLAY POSITION, not __rowid.** __rowid is stable identity
@@ -21,7 +21,7 @@ Order ID stays "535113847", not 535113847.0) — display fidelity the typed quer
 projection would lose.
 
 **Caching is incremental, and that is a correctness-shaped performance choice.**
-One connection is cached per base file, holding the `data` table at some delta
+One connection is cached per base file, holding the `base_raw` table at some delta
 version. Because the log is APPEND-ONLY, advancing that table from version N to
 version M means replaying only deltas N+1..M onto it — measured at ~1 ms, versus
 ~750 ms to rebuild a 100k-row table from Parquet. Keying the cache by version
@@ -63,8 +63,8 @@ def _connect(base_file_url: str, deltas: list[dict]) -> duckdb.DuckDBPyConnectio
     path = get_base_file_store().readable_path(base_file_url)
     con = duckdb.connect()
     # A real table (not a view): deltas mutate it. Raw values are preserved.
-    con.execute(f"CREATE TABLE data AS SELECT * FROM read_parquet({_lit(path)})")
-    _apply_deltas(con, "data", deltas)
+    con.execute(f"CREATE TABLE base_raw AS SELECT * FROM read_parquet({_lit(path)})")
+    _apply_deltas(con, "base_raw", deltas)
     return con
 
 
@@ -83,7 +83,7 @@ def get_connection(base_file_url: str, deltas: list[dict]) -> duckdb.DuckDBPyCon
             # would silently skip changes, which is worse than a slow rebuild.
             oldest = min((int(d.get("seq", 0)) for d in pending), default=want + 1)
             if pending and oldest <= have + 1:
-                _apply_deltas(con, "data", pending)
+                _apply_deltas(con, "base_raw", pending)
                 _cache[base_file_url] = (con, want)
                 _cache.move_to_end(base_file_url)
                 return con
@@ -119,9 +119,9 @@ def read_window(
     start = max(0, int(start))
     con = get_connection(base_file_url, deltas)
 
-    total = int(con.execute("SELECT COUNT(*) FROM data").fetchone()[0])
+    total = int(con.execute("SELECT COUNT(*) FROM base_raw").fetchone()[0])
     cur = con.execute(
-        f'SELECT * FROM data ORDER BY "{ROWID}" LIMIT ? OFFSET ?', [count, start]
+        f'SELECT * FROM base_raw ORDER BY "{ROWID}" LIMIT ? OFFSET ?', [count, start]
     )
     col_names = [d[0] for d in cur.description]
     raw = cur.fetchall()

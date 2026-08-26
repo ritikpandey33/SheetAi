@@ -47,13 +47,21 @@ def project(base, deltas):
     return get_base_projection(url, headers, "Sheet1", deltas)
 
 
-def as_deltas(*groups):
+def as_deltas(*groups, seq_start=1):
     """Entries from compute_write → the shape the delta log hands back (`seq`
-    numbered in append order), so replay is exercised exactly as in production."""
+    numbered in append order), so replay is exercised exactly as in production.
+
+    `seq_start` lets a caller append after deltas it built by hand (a SQL write,
+    say), keeping the sequence contiguous — a gap would force a full rebuild
+    instead of the forward walk under test."""
     out = []
     for entries in groups:
         for e in entries:
-            out.append({"seq": len(out) + 1, "op": e["op"], "payload": e["payload"]})
+            out.append({
+                "seq": seq_start + len(out),
+                "op": e["op"],
+                "payload": e["payload"],
+            })
     return out
 
 
@@ -124,11 +132,10 @@ def test_empty_edit_list_is_a_no_op_not_an_error(base):
 def test_stale_rowid_is_skipped_not_applied_to_another_row(base):
     """A row deleted underneath the client's window must NOT cause the edit to
     slide onto a different row. It is dropped and counted."""
-    con, columns, _ = project(base, [])
-    del_entries, _ = compute_write(con, columns, "delete_rows_where", {
-        "column": "Vendor", "operator": "equals", "value": "Globex",
-    })
-    deltas = as_deltas(del_entries)
+    deltas = [{
+        "seq": 1, "op": "sql",
+        "payload": {"sql": """DELETE FROM base_raw WHERE "Vendor" = 'Globex'"""},
+    }]
 
     con2, cols2, _ = project(base, deltas)
     entries, count = compute_write(con2, cols2, "set_cells_by_rowid", {
@@ -141,7 +148,7 @@ def test_stale_rowid_is_skipped_not_applied_to_another_row(base):
     assert entries[0]["payload"]["rowids"] == [3]
     assert "1 skipped" in entries[0]["summary"]
 
-    con3, _c, _ = project(base, as_deltas(del_entries, entries))
+    con3, _c, _ = project(base, deltas + as_deltas(entries, seq_start=2))
     assert read_col(con3, "Vendor") == ["Acme", "Initech2", "Hooli"]
 
 

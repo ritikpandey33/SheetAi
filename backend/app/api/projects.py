@@ -3,13 +3,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
 from typing import List
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from app.db.session import get_db
 from app.db.models import Project, Sheet, User
 from app.schemas.projects import ProjectCreate, ProjectResponse, TemplateRequest, TemplateResponse
 from app.dependencies import get_current_user
 from app.templates.definitions import TEMPLATES, build_template_sheet_data
+from app.files.base_sheet import base_from_univer
 
 router = APIRouter()
 
@@ -44,13 +45,18 @@ async def create_from_template(
         if not first_sheet:
             # Edge case: project exists but has no sheets — create one
             sheet_data = build_template_sheet_data(body.template_id)
+            sheet_id = uuid4()
+            base = await base_from_univer(sheet_id, {"sheets": [sheet_data]})
             first_sheet = Sheet(
+                id=sheet_id,
                 project_id=existing_project.id,
                 user_id=current_user.id,
                 name=project_name,
-                sheet_data={"sheets": [sheet_data]},
-                row_count=100,
-                col_count=sheet_data["columnCount"],
+                base_file_url=base["base_file_url"],
+                base_row_count=base["row_count"],
+                base_col_schema=base["columns"],
+                row_count=base["row_count"],
+                col_count=len(base["columns"]),
             )
             db.add(first_sheet)
             await db.commit()
@@ -70,13 +76,18 @@ async def create_from_template(
 
     # Create pre-filled sheet
     sheet_data = build_template_sheet_data(body.template_id)
+    sheet_id = uuid4()
+    base = await base_from_univer(sheet_id, {"sheets": [sheet_data]})
     new_sheet = Sheet(
+        id=sheet_id,
         project_id=new_project.id,
         user_id=current_user.id,
         name=project_name,
-        sheet_data={"sheets": [sheet_data]},
-        row_count=100,
-        col_count=sheet_data["columnCount"],
+        base_file_url=base["base_file_url"],
+        base_row_count=base["row_count"],
+        base_col_schema=base["columns"],
+        row_count=base["row_count"],
+        col_count=len(base["columns"]),
     )
     db.add(new_sheet)
     await db.commit()

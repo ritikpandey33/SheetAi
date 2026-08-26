@@ -1,51 +1,57 @@
 """
-Validates the JSON actions returned by GPT.
-Ensures all action names are in the frozen 15-action list and required params exist.
+Validates the JSON actions returned by the planner model.
 
-NOTE: GPT-4o mini generates the actions structure inconsistently, especially for
-large payloads like append_rows. This validator normalizes all known malformed
-shapes before validation so execution is not blocked by structural quirks.
+Ensures every action name is one the product actually implements and that its
+required params are present. Data writes are no longer among them — the model
+expresses those as SQL through `run_sql` (see ALLOWED_ACTIONS below).
 
-Known GPT-4o mini structural mistakes this validator handles:
-  1. actions is a dict  { "append_rows": {"rows": [...]} }   instead of array
-  2. rows at action level { "name": "append_rows", "rows": [...] } instead of params
+Models generate the actions structure inconsistently, especially for large
+payloads. This validator normalizes the known malformed shapes before
+validation so execution is not blocked by structural quirks:
+  1. actions is a dict  { "run_sql": {"queries": [...]} }   instead of array
+  2. params at action level { "name": "run_sql", "queries": [...] }
   3. params missing entirely — all keys at action level
 """
 
+# ── The model's action vocabulary ────────────────────────────────────────────
+#
+# DATA writes are NOT in this table. On 2026-08-26 the whole enumerated write
+# vocabulary (set_cells_where, delete_rows_where, transform_column, …) was
+# deleted: reads had no ceiling because the model writes SQL, writes had one
+# because every capability was a named action, and each new capability meant a
+# code change. Both directions now go through `run_sql` — a write is a single
+# UPDATE/DELETE/INSERT/ALTER against the base table, validated by
+# `projection.validate_sql(allow_write=True)` and stored verbatim as a delta.
+#
+# What is still enumerated here is PRESENTATION, which is not in the data at
+# all and cannot be expressed as SQL: colours, freezing, merging, sorting the
+# view. Those are executed by the frontend against the Univer facade.
 ALLOWED_ACTIONS = {
-    # Tier 1 — Direct operations
-    "set_cell":          {"required": ["cell", "value"]},
-    "set_range":         {"required": ["range", "values"]},
+    # Structure the facade owns
     "insert_row":        {"required": ["index", "count"]},
-    "delete_row":        {"required": ["index", "count"]},
     "insert_column":     {"required": ["index", "count"]},
-    "delete_column":     {"required": ["index", "count"]},
     "apply_formula":     {"required": ["cell", "formula"]},
-    "rename_header":     {"required": ["index", "value"]},
-    "clear_range":       {"required": ["range"]},
     "rename_sheet":      {"required": ["name"]},
     "create_sheet":      {"required": ["name"]},  # headers is optional
-    # Tier 2 — Bulk conditional (executed by frontend against all rows)
-    "delete_rows_where":    {"required": ["column", "operator", "value"]},
-    "set_cells_where":      {"required": ["column", "operator", "value", "target_column", "new_value"]},
-    "highlight_rows_where": {"required": ["column", "operator", "value", "color"]},
-    "clear_rows_where":     {"required": ["column", "operator", "value"]},
-    "delete_columns_where": {"required": ["header_names"]},
-    "delete_empty_columns": {"required": []},  # no params needed
-    # Chat file upload action
+    # Adding rows the user UPLOADED through chat. Deliberately not run_sql: the
+    # values come from a parsed document, and an INSERT built by the model is
+    # exactly where it starts inventing data (see the append_rows
+    # anti-hallucination rule in prompt_builder). A structured payload can be
+    # checked against the file; a SQL literal cannot.
     "append_rows":          {"required": ["rows"]},
-    # Facade-backed actions (re-enabled 2026-07-11 — real implementations now)
+    # Presentation — no SQL equivalent (the sheet's data has no notion of
+    # colour or frozen panes), so these stay named actions on purpose.
+    "highlight_rows_where": {"required": ["column", "operator", "value", "color"]},
     "sort_range":           {"required": ["column"]},          # order optional (asc default)
-    "remove_duplicates":    {"required": []},                  # columns optional (all by default)
     "format_cells":         {"required": ["range"]},           # bold/italic/underline/font_color/background_color/font_size optional
     "freeze_row":           {"required": []},                  # count optional (1 by default, 0 = unfreeze)
     "merge_cells":          {"required": ["range"]},           # direction optional (all|across|vertical)
     # Server-side tools — resolved in ai.py, never sent to the frontend.
     # get_product_help: topic optional (missing/unknown → full reference).
-    # run_sql: 'queries' is a list of {purpose, sql}; each sql is validated as
-    # a single read-only SELECT in projection.py before it ever executes.
-    # Replaced read_range/aggregate/count_rows_where/list_empty_columns/
-    # inspect_column on 2026-07-19 (decisions.md D1).
+    # run_sql: 'queries' is a list of {purpose, sql}. Each statement is routed
+    # by projection.is_write_sql and validated before it executes: a SELECT
+    # runs read-only against the typed `sheet` view, a write is counted against
+    # the real table and committed as a delta.
     "get_product_help":     {"required": []},
     "run_sql":              {"required": ["queries"]},
 }

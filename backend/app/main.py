@@ -49,9 +49,6 @@ app.include_router(ai_router, prefix="/api/ai", tags=["AI"])
 from app.api.chat import router as chat_router
 app.include_router(chat_router, prefix="/api/chat", tags=["Chat"])
 
-from app.api.analytics import router as analytics_router
-app.include_router(analytics_router, prefix="/api/analytics", tags=["Analytics"])
-
 
 @app.get("/health")
 async def health_check():

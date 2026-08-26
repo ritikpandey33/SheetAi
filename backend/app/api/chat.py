@@ -16,7 +16,7 @@ from typing import Optional
 from uuid import UUID
 
 from app.db.session import get_db
-from app.db.models import User, ChatSession, ChatMessage, SheetVersion
+from app.db.models import User, ChatSession, ChatMessage
 from app.api.auth import get_current_user
 
 router = APIRouter()
@@ -122,20 +122,6 @@ async def get_session_messages(
     messages_page = all_messages[-limit:] if not before_id else all_messages[-limit:]
     has_earlier = total > limit if not before_id else len(all_messages) > limit
 
-    # SheetVersion ids for these messages — lets restored history show working
-    # "Undo to this point" buttons (the linkage always existed in the DB, it
-    # was just never surfaced to the client).
-    version_map: dict = {}
-    page_ids = [m.id for m in messages_page]
-    if page_ids:
-        version_result = await db.execute(
-            select(SheetVersion.message_id, SheetVersion.id).where(
-                SheetVersion.message_id.in_(page_ids)
-            )
-        )
-        for message_id, version_id in version_result:
-            version_map[message_id] = str(version_id)
-
     # Analytics sessions store the uploaded-file context in sheet_context_snapshot
     # (sheet sessions store {headers, row_count} there instead — .get() returns None)
     file_context = None
@@ -155,7 +141,6 @@ async def get_session_messages(
                 "role": m.role,
                 "content": m.content or "",
                 "actions_json": m.actions_json or [],
-                "version_id": version_map.get(m.id),
                 "created_at": m.created_at.isoformat(),
             }
             for m in messages_page

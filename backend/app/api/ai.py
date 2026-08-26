@@ -4,7 +4,6 @@ Receives user message + sheet context, calls GPT, validates response, persists c
 
 Phase 1 additions:
 - Auto-title: generates session title from first user message
-- SheetVersion snapshot: taken BEFORE assistant message is saved (strict order)
 - sheet_context_snapshot: stored on session creation for future RAG filtering
 """
 import asyncio
@@ -19,18 +18,23 @@ from sqlalchemy import func
 from typing import Optional
 
 from app.db.session import get_db
-from app.db.models import User, Sheet, ChatSession, ChatMessage, SheetVersion
+from app.db.models import User, Sheet, ChatSession, ChatMessage
 from app.api.auth import get_current_user
 from app.ai.prompt_builder import build_prompt
 from app.ai.planner import call_gpt
 from app.ai.validators import validate_actions, SERVER_SIDE_TOOLS
 from app.ai.product_help import get_product_help
-from app.ai.sheet_tools import profile_columns, render_profiles
-from app.ai.projection import run_queries, run_queries_base, get_base_projection
+from app.ai.sheet_tools import render_profiles
+from app.ai.projection import (
+    run_queries_base,
+    get_base_projection,
+    count_write_sql,
+    is_write_sql,
+    UnsafeSQLError,
+)
 from app.ai.sheet_writes import compute_write, WRITE_ACTIONS, WriteError
 from app.db.delta_log import get_deltas, append_deltas
 from app.files.base_reader import read_window
-from app.db.version_utils import create_sheet_version
 
 router = APIRouter()
 
@@ -64,25 +68,6 @@ def _generate_title(raw_message: str) -> str:
         text = text[:45].rstrip()
 
     return text or "New conversation"
-
-
-async def _maybe_snapshot_sheet(
-    db: AsyncSession,
-    sheet: Sheet,
-    has_actions: bool,
-) -> Optional["SheetVersion"]:
-    """Create a SheetVersion snapshot BEFORE the assistant message is persisted.
-    Only snapshots when the response contains actions (i.e., the sheet will change).
-    Returns the SheetVersion object if created (caller links message_id after flush), else None.
-
-    STRICT ORDER:
-    1. Call this BEFORE adding the assistant ChatMessage.
-    2. After flushing the assistant message, set version.message_id = assistant_msg.id
-    """
-    if not has_actions:
-        return None
-    # Shared helper enforces the retention cap; message_id linked after flush.
-    return await create_sheet_version(db, sheet, message_id=None)
 
 
 _PHANTOM_DONE = re.compile(
@@ -200,7 +185,6 @@ class ChatResponse(BaseModel):
     # Actions the validator refused (unsupported/unknown/malformed) — the
     # frontend shows these as failed chips so nothing is silently swallowed.
     dropped_actions: list[DroppedAction] = []
-    version_id: Optional[str] = None  # set when a SheetVersion snapshot was created
     # Model-written checklist for mutating/multi-step turns (transparency)
     plan: list[str] = []
     # True when a base-file sheet's data changed via delta this turn, so the
@@ -282,15 +266,13 @@ async def ai_chat(
     # Base-file sheets have no document to profile; schema + stats come from the
     # base file (server truth). The client's getSheetContext only sees the ~2k
     # loaded window, so it cannot be trusted for size or full-column stats here.
-    is_base = (sheet.storage_mode or "blob") == "base_file" and bool(sheet.base_file_url)
     base_headers = [c.get("name") for c in (sheet.base_col_schema or [])]
     # Deltas at the START of this turn: reads (schema + run_sql) see the current
     # committed state. Writes later in the turn append on top.
-    base_deltas = await get_deltas(db, sheet.id) if is_base else []
+    base_deltas = await get_deltas(db, sheet.id)
 
-    sheet_profile = None
     context_dict = None
-    if is_base:
+    if sheet.base_file_url:
         _con, base_cols, base_meta = await asyncio.to_thread(
             get_base_projection, sheet.base_file_url, base_headers, sheet.name, base_deltas
         )
@@ -309,22 +291,6 @@ async def ai_chat(
             ],
             "column_profiles": render_profiles(base_cols, base_meta),
         }
-    elif request.context:
-        sheet_profile = await asyncio.to_thread(
-            profile_columns, sheet.sheet_data, request.context.sheet_name
-        )
-        context_dict = {
-            "headers": request.context.headers,
-            "sample_rows": request.context.sample_rows,
-            "total_rows": request.context.total_rows,
-            "total_cols": request.context.total_cols,
-            "sheet_name": request.context.sheet_name,
-            "header_row": request.context.header_row,
-            "mixed_type_columns": request.context.mixed_type_columns,
-            # Deterministic per-column stats, and the SQL schema for run_sql.
-            "column_profiles": render_profiles(*sheet_profile),
-        }
-
     history_result = await db.execute(
         select(ChatMessage)
         .where(ChatMessage.session_id == session.id)
@@ -393,6 +359,15 @@ async def ai_chat(
     sheet_name_ctx = request.context.sheet_name if request.context else None
     last_tool_results: list[str] = []
     executed_sql: list[dict] = []
+    # Writes now happen INSIDE the tool loop, because a write is just a run_sql
+    # query whose statement mutates. These therefore have to outlive the loop.
+    data_changed = False
+    write_summary: Optional[str] = None
+    # What ACTUALLY ran, recorded on the message. This is the only success
+    # record that exists for a base sheet, and it is what history replays —
+    # never the model's own prose. See the "phantom Done" scar in decisions.md.
+    write_outcomes: list[dict] = []
+    applied: list[str] = []
     for _tool_round in range(3):
         tool_calls = [a for a in validated["actions"] if a["name"] in SERVER_SIDE_TOOLS]
         if not tool_calls:
@@ -405,26 +380,92 @@ async def ai_chat(
                 if name == "get_product_help":
                     output = get_product_help([params.get("topic", "")])
                 else:  # run_sql
-                    # The whole batch runs before the next model call — that,
-                    # not concurrency, is what makes batching worth having.
-                    if is_base:
-                        output, records = await asyncio.to_thread(
+                    queries = params.get("queries") or []
+                    # One tool, both directions. A statement that mutates is
+                    # split out here and committed as a delta; everything else
+                    # is a read. The model does not choose which path it takes
+                    # — the parser does, so it cannot smuggle a write through
+                    # the read path or vice versa.
+                    writes = [
+                        q for q in queries if is_write_sql(q.get("sql", ""))
+                    ]
+                    reads = [q for q in queries if q not in writes]
+
+                    parts: list[str] = []
+                    if reads:
+                        # The whole batch runs before the next model call —
+                        # that, not concurrency, is what makes batching worth
+                        # having.
+                        out, records = await asyncio.to_thread(
                             run_queries_base,
                             sheet.base_file_url,
                             base_headers,
                             sheet.name,
                             base_deltas,
-                            params.get("queries") or [],
+                            reads,
                         )
-                    else:
-                        output, records = await asyncio.to_thread(
-                            run_queries,
-                            sheet.sheet_data,
-                            sheet_name_ctx,
-                            params.get("queries") or [],
-                            sheet_profile,
-                        )
-                    executed_sql.extend(records)
+                        executed_sql.extend(records)
+                        parts.append(out)
+
+                    for q in writes:
+                        stmt = q.get("sql", "")
+                        purpose = q.get("purpose") or "write"
+                        try:
+                            # Recompute against the latest deltas — each write
+                            # builds on the one before it.
+                            cur_deltas = await get_deltas(db, sheet.id)
+                            count = await asyncio.to_thread(
+                                count_write_sql,
+                                sheet.base_file_url,
+                                base_headers,
+                                sheet.name,
+                                cur_deltas,
+                                stmt,
+                            )
+                            summary = f"{purpose} — {count:,} row(s) affected"
+                            # The delta stores the STATEMENT, not the rows it
+                            # touched: a whole-column update is a few bytes
+                            # instead of 100k values, and it replays exactly.
+                            await append_deltas(db, sheet.id, [{
+                                "op": "sql",
+                                "payload": {"sql": stmt},
+                                "summary": summary,
+                            }])
+                            applied.append(summary)
+                            data_changed = True
+                            # row_count must carry the AFFECTED count. Without
+                            # it the UI renders "0 rows" next to a statement
+                            # that changed 219 — the same query list that
+                            # exists to make writes auditable then contradicts
+                            # the server's own summary.
+                            executed_sql.append({
+                                "purpose": purpose, "sql": stmt, "row_count": count,
+                            })
+                            write_outcomes.append({
+                                "name": "run_sql", "params": {"sql": stmt},
+                                "result": {"success": True, "detail": summary},
+                            })
+                            parts.append(f"OK — {summary}")
+                        except (UnsafeSQLError, WriteError) as e:
+                            applied.append(f"couldn't apply {purpose}: {e}")
+                            write_outcomes.append({
+                                "name": "run_sql", "params": {"sql": stmt},
+                                "result": {"success": False, "error": str(e)},
+                            })
+                            parts.append(f"REJECTED — {e}")
+                        except Exception as e:  # a write bug must not kill the turn
+                            applied.append(f"error applying {purpose}: {e}")
+                            write_outcomes.append({
+                                "name": "run_sql", "params": {"sql": stmt},
+                                "result": {"success": False, "error": str(e)},
+                            })
+                            parts.append(f"FAILED — {e}")
+
+                    # A write invalidates the read snapshot this turn started
+                    # with; later rounds must see the new state.
+                    if writes and data_changed:
+                        base_deltas = await get_deltas(db, sheet.id)
+                    output = "\n\n".join(parts) if parts else "(no queries)"
             except Exception as e:  # a tool bug must not kill the turn
                 output = f"{name} error: {e}"
             results.append(f"── {name} ──\n{output}" if name != "run_sql" else output)
@@ -487,78 +528,68 @@ async def ai_chat(
         a for a in validated["actions"] if a["name"] not in SERVER_SIDE_TOOLS
     ]
 
-    # ── Base-file sheets: DATA writes go through SQL -> delta, NOT the facade ──
-    # The client windowed grid holds only ~2k rows, so a facade write there is a
-    # phantom. Intercept data-write actions and apply them as deltas server-side;
-    # they never reach the frontend. Formatting/structure isn't supported on base
-    # sheets yet, so it's dropped honestly rather than silently no-op'd.
-    data_changed = False
-    write_summary: Optional[str] = None
-    # What ACTUALLY ran, recorded on the message. This is the only success record
-    # that exists for a base sheet, and it is what history replays — never the
-    # model's own prose. See the "phantom Done" scar in decisions.md.
-    write_outcomes: list[dict] = []
-    if is_base and validated["actions"]:
-        data_writes = [a for a in validated["actions"] if a["name"] in WRITE_ACTIONS]
-        others = [a for a in validated["actions"] if a["name"] not in WRITE_ACTIONS]
-        applied: list[str] = []
-        for a in data_writes:
-            try:
-                # Recompute against the latest deltas — each write builds on the last.
-                cur_deltas = await get_deltas(db, sheet.id)
-                con, columns, _m = await asyncio.to_thread(
-                    get_base_projection, sheet.base_file_url, base_headers, sheet.name, cur_deltas
-                )
-                entries, _count = await asyncio.to_thread(
-                    compute_write, con, columns, a["name"], a.get("params", {})
-                )
-                await append_deltas(db, sheet.id, entries)
-                summary = next((e["summary"] for e in entries if e.get("summary")), a["name"])
-                applied.append(summary)
-                data_changed = True
-                write_outcomes.append({
-                    "name": a["name"], "params": a.get("params", {}),
-                    "result": {"success": True, "detail": summary},
-                })
-            except WriteError as e:
-                applied.append(f"couldn't apply {a['name']}: {e}")
-                write_outcomes.append({
-                    "name": a["name"], "params": a.get("params", {}),
-                    "result": {"success": False, "error": str(e)},
-                })
-            except Exception as e:  # a write bug must not kill the turn
-                applied.append(f"error applying {a['name']}: {e}")
-                write_outcomes.append({
-                    "name": a["name"], "params": a.get("params", {}),
-                    "result": {"success": False, "error": str(e)},
-                })
-        for a in others:
+    # ── Base-file sheets: DATA writes already happened, in the tool loop ──
+    # A write is a run_sql statement that mutates, committed as a delta the
+    # moment it ran. What is left here is the facade half: the client windowed
+    # grid holds only ~2k rows, so formatting/structure on a base sheet would be
+    # a phantom. It is dropped honestly rather than silently no-op'd.
+    # append_rows is the one structured write the model still emits (rows
+    # parsed from an uploaded document). Everything else it could send here
+    # is presentation, which a windowed grid cannot honour.
+    structured = [a for a in validated["actions"] if a["name"] in WRITE_ACTIONS]
+    others = [a for a in validated["actions"] if a["name"] not in WRITE_ACTIONS]
+    for a in structured:
+        try:
+            cur_deltas = await get_deltas(db, sheet.id)
+            con, columns, _m = await asyncio.to_thread(
+                get_base_projection,
+                sheet.base_file_url, base_headers, sheet.name, cur_deltas,
+            )
+            entries, _count = await asyncio.to_thread(
+                compute_write, con, columns, a["name"], a.get("params", {})
+            )
+            await append_deltas(db, sheet.id, entries)
+            summary = next(
+                (e["summary"] for e in entries if e.get("summary")), a["name"]
+            )
+            applied.append(summary)
+            data_changed = True
             write_outcomes.append({
                 "name": a["name"], "params": a.get("params", {}),
-                "result": {"success": False,
-                           "error": "not supported on large sheets yet"},
+                "result": {"success": True, "detail": summary},
             })
-        note_parts = []
-        if applied:
-            note_parts.append("Done: " + "; ".join(applied) + ". You can undo this.")
-        if others:
-            note_parts.append(
-                "(Formatting and structural edits aren't available on large sheets yet.)"
-            )
-        # The outcome is returned and rendered SEPARATELY — it is deliberately not
-        # concatenated into `explanation`. Putting it in the message body made it
-        # part of conversation history, and the model learned to reproduce
-        # "Done: Deleted column(s): X. You can undo this." as prose on a turn
-        # where it emitted no action at all — a confident claim with no write
-        # behind it. The success line must only ever be server-authored.
-        write_summary = " ".join(note_parts) or None
-        # Nothing goes to the facade for base sheets.
-        validated["actions"] = []
-
-    if is_base:
-        validated["explanation"] = _strip_phantom_completion(
-            validated["explanation"], data_changed
+        except Exception as e:  # a write bug must not kill the turn
+            applied.append(f"couldn't apply {a['name']}: {e}")
+            write_outcomes.append({
+                "name": a["name"], "params": a.get("params", {}),
+                "result": {"success": False, "error": str(e)},
+            })
+    for a in others:
+        write_outcomes.append({
+            "name": a["name"], "params": a.get("params", {}),
+            "result": {"success": False,
+                       "error": "not supported on large sheets yet"},
+        })
+    note_parts = []
+    if applied:
+        note_parts.append("Done: " + "; ".join(applied) + ". You can undo this.")
+    if others:
+        note_parts.append(
+            "(Formatting and structural edits aren't available on large sheets yet.)"
         )
+    # The outcome is returned and rendered SEPARATELY — it is deliberately not
+    # concatenated into `explanation`. Putting it in the message body made it
+    # part of conversation history, and the model learned to reproduce
+    # "Done: Deleted column(s): X. You can undo this." as prose on a turn
+    # where it emitted no action at all — a confident claim with no write
+    # behind it. The success line must only ever be server-authored.
+    write_summary = " ".join(note_parts) or None
+    # Nothing goes to the facade for base sheets.
+    validated["actions"] = []
+
+    validated["explanation"] = _strip_phantom_completion(
+        validated["explanation"], data_changed
+    )
 
     # A protocol failure is reported as a failed chip, NOT folded into the
     # explanation — putting it in the message body is what contaminated history
@@ -576,16 +607,6 @@ async def ai_chat(
 
     has_actions = len(validated["actions"]) > 0
 
-    # 8. ── SNAPSHOT FIRST (strict order) ───────────────────────────────────────────
-    # Create SheetVersion with message_id=None (FK is nullable).
-    # We link it to the assistant message AFTER that message is flushed.
-    version = await _maybe_snapshot_sheet(
-        db=db,
-        sheet=sheet,
-        has_actions=has_actions,
-    )
-    # ── END SNAPSHOT ────────────────────────────────────────────────────
-
     # 9. Save assistant message with actions
     assistant_msg = ChatMessage(
         id=uuid.uuid4(),
@@ -601,9 +622,6 @@ async def ai_chat(
     db.add(assistant_msg)
     await db.flush()  # flush so assistant_msg.id is now in chat_messages
 
-    # 10. Now that chat_messages row exists, link the version to it
-    if version is not None:
-        version.message_id = assistant_msg.id
 
     await db.commit()
 
@@ -614,7 +632,6 @@ async def ai_chat(
         actions=[ActionItem(**a) for a in validated["actions"]],
         executed_sql=[ExecutedQuery(**q) for q in executed_sql],
         dropped_actions=[DroppedAction(**d) for d in validated.get("dropped_actions", [])],
-        version_id=str(version.id) if version else None,  # frontend uses this for "↩ Undo" button
         plan=validated.get("plan", []),
         data_changed=data_changed,
         write_summary=write_summary,

@@ -30,11 +30,14 @@ def prep(parsed):
 
 def test_a_well_formed_response_has_no_errors():
     ok = {"explanation": "Deleting.", "actions": [
-        {"name": "delete_columns_where", "params": {"header_names": ["Order Date"]}}
+        {"name": "run_sql", "params": {"queries": [
+            {"purpose": "drop the column",
+             "sql": 'ALTER TABLE base_raw DROP COLUMN "Order Date"'},
+        ]}}
     ]}
     parsed, errors = prep(ok)
     assert errors == []
-    assert parsed["actions"][0]["name"] == "delete_columns_where"
+    assert parsed["actions"][0]["name"] == "run_sql"
 
 
 def test_no_actions_is_valid_not_an_error():
@@ -73,10 +76,10 @@ def test_actions_as_a_dict_is_salvaged_not_rejected():
 def test_params_hoisted_to_action_level_are_salvaged():
     parsed, errors = prep({
         "explanation": "x",
-        "actions": [{"name": "rename_header", "index": 2, "value": "Nation"}],
+        "actions": [{"name": "insert_row", "index": 2, "count": 1}],
     })
     assert errors == []
-    assert parsed["actions"][0]["params"] == {"index": 2, "value": "Nation"}
+    assert parsed["actions"][0]["params"] == {"index": 2, "count": 1}
 
 
 # ── the hole this closes: lossy normalization used to be silent ─────────────

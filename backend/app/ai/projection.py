@@ -1,19 +1,20 @@
 """
-The DuckDB projection: a typed, read-only, DISPOSABLE view of the sheet
-document, plus the `run_sql` batch tool that queries it.
+The DuckDB projection: a typed, read-only view over a sheet's BASE FILE, plus
+the `run_sql` tool that both queries and writes it.
 
-Truth model (decisions.md D11): the Univer/JSONB document is the single source
-of truth. This projection is a cache — rebuilt whenever the document's content
-checksum changes, memoized in between, never persisted. Because it owns nothing
-durable it cannot drift, and the sync layer the first architecture draft called
-"the hardest problem in v2" collapses into cache invalidation.
+Truth model (decisions.md D14, D22): truth is the immutable Parquet base file
+plus the append-only delta log. This module builds a queryable projection of
+that truth — `base_raw` (all-VARCHAR, the write target and replay surface) and
+`_rows`/`sheet` (typed, what reads see) — and caches it per base file,
+advancing it forward as deltas arrive rather than rebuilding.
 
 Two rules that must not be relaxed:
-  * The projection is READ-ONLY. Data writes go through the document like every
-    other edit, which is what keeps them versioned and undoable (architecture
-    §9). Never "optimize" a write by applying it to DuckDB directly.
-  * SELECT-only, enforced by DuckDB's own parser. The model writes this SQL;
+  * READS are SELECT-only and WRITES may only target `base_raw`, both enforced
+    by DuckDB's own parser (`validate_sql`). The model writes this SQL;
     isolation is non-negotiable (D2).
+  * A write is never applied to the projection directly. It is appended to the
+    delta log and replayed, which is what keeps it undoable (architecture §10).
+    `count_write_sql` runs the statement only to COUNT it, then rolls back.
 
 Batching, not parallelism: queries cost 0.4-3.3 ms while a model call costs
 3,000-4,500 ms. Running a batch concurrently would save single-digit
@@ -34,21 +35,11 @@ from app.ai.sheet_tools import (
     MAX_DISTINCT,
     NUMERIC_RATIO,
     NUMERIC_STRIP,
-    _cell_value,
-    get_active_sheet_cells,
-    get_extent,
-    profile_columns,
-    sanitize_name,
 )
-from app.db.sheet_delta import compute_checksum
+from app.ai.transforms import update_sql
 from app.files.base_store import get_base_file_store
 
 TABLE = "sheet"
-
-# How many built projections stay resident. Each holds an in-memory DuckDB
-# database (~a few MB for a 96k-cell sheet), so this is a memory/latency trade,
-# not a correctness one — a miss costs one 163 ms rebuild.
-CACHE_SIZE = 8
 
 # Base-file projections are cached per base file and kept ADVANCEABLE, which
 # means each entry retains `base_raw` (all-VARCHAR) alongside the typed `_rows`
@@ -70,8 +61,21 @@ THREADS = 2
 # SELECT by DuckDB, so the leading keyword is checked too.
 _STARTS_OK = re.compile(r"^\s*(?:with|select|\()", re.IGNORECASE)
 
-_cache: "OrderedDict[str, tuple]" = OrderedDict()
-
+# The one table a generated WRITE may target. Writes replay onto the raw
+# all-VARCHAR base (columns named by their DISPLAY header), never the typed
+# projection — so preview and commit run in the same address space and cannot
+# disagree. Reads keep using the typed `sheet` view.
+WRITE_TABLE = "base_raw"
+# ALTER is included so column drop/rename/add stay expressible: they are DDL,
+# not DML, and without them the SQL write path would be a capability REGRESSION
+# against the action vocabulary it replaced.
+_WRITE_TYPES = ("UPDATE", "DELETE", "INSERT", "ALTER")
+_WRITE_STARTS_OK = re.compile(r"^\s*(?:update|delete|insert|alter)\s", re.IGNORECASE)
+_WRITE_TARGET = re.compile(
+    r"^\s*(?:update\s+|delete\s+from\s+|insert\s+into\s+|alter\s+table\s+)"
+    r"[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
 
 # ── Building ─────────────────────────────────────────────────────────────────
 
@@ -126,109 +130,43 @@ def _lock_down(con: duckdb.DuckDBPyConnection) -> None:
     _try_settings(con, ("SET enable_external_access=false",))
 
 
-def _build(
-    sheet_data: Any, sheet_name: Optional[str], profile: Optional[tuple] = None
-) -> tuple:
-    """Document → typed DuckDB table. Returns (con, columns, meta, build_ms).
-
-    `profile` is the (columns, meta) pair from sheet_tools.profile_columns. The
-    caller has almost always computed it already to build the prompt, and it is
-    a ~210 ms full scan — rescanning here would double it for nothing.
-    """
-    started = time.perf_counter()
-    columns, meta = profile if profile is not None else profile_columns(
-        sheet_data, sheet_name
-    )
-    con = _connect()
-
-    if not columns:
-        con.execute(f'CREATE TABLE "{TABLE}" (empty_sheet VARCHAR)')
-        _lock_down(con)
-        return con, columns, meta, (time.perf_counter() - started) * 1000
-
-    cell_data, _ = get_active_sheet_cells(sheet_data, sheet_name)
-    max_row, _ = get_extent(cell_data)
-    header_row = meta["header_row"]
-    indices = [c["index"] for c in columns]
-
-    # Stage 1: everything lands as VARCHAR, exactly as the document holds it.
-    #
-    # Via an in-memory CSV, NOT executemany. DuckDB's row-at-a-time INSERT is
-    # pathological on a columnar store — measured 37,000 ms for 2,000x23, and
-    # superlinear, versus 273 ms for 6,096x23 through read_csv. This is the
-    # same registerFileText -> read_csv path the analytics page already uses.
-    #
-    # all_varchar is essential: letting read_csv infer types is exactly the
-    # bug in architecture.md §4, where 3 dirty cells typed a whole column
-    # VARCHAR and made SUM() hard-error. Typing is stage 2's job, from the
-    # profile, with TRY_CAST.
-    buf = io.StringIO()
-    writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow([c["sql_name"] for c in columns])
-    for r in range(header_row + 1, max_row + 1):
-        writer.writerow([_cell_value(cell_data, r, i) for i in indices])
-    buf.seek(0)
-    con.read_csv(buf, header=True, all_varchar=True).to_table("_raw")
-
-    # Stage 2: TRY_CAST into the profiled types. Dirty values become NULL —
-    # the correct semantic, and the reason 3 bad cells no longer break SUM().
-    projected = ", ".join(
-        (
-            f'{_numeric_expr(c["sql_name"])} AS "{c["sql_name"]}"'
-            if c["sql_type"] == "DOUBLE"
-            else f'"{c["sql_name"]}"'
-        )
-        for c in columns
-    )
-    con.execute(f'CREATE TABLE "{TABLE}" AS SELECT {projected} FROM _raw')
-    con.execute("DROP TABLE _raw")
-    _lock_down(con)
-
-    return con, columns, meta, (time.perf_counter() - started) * 1000
-
-
-def get_projection(
-    sheet_data: Any, sheet_name: Optional[str] = None, profile: Optional[tuple] = None
-) -> tuple:
-    """Cached (con, columns, meta). Rebuilt when the document changes.
-
-    Invalidation is the content checksum — the same `compute_checksum` the
-    versioning layer already uses. Hanging staleness off CONTENT rather than
-    off an event means an edit path that forgets to notify us cannot serve a
-    stale answer, which is the P0 failure this design fears most.
-
-    The checksum costs ~280 ms on a 140k-cell document and is paid on every
-    query. That is deliberate: a cheaper fingerprint derived from the profile
-    would collide on row reorderings — identical column statistics, different
-    row-level answers — and buy speed with exactly the wrong currency.
-    """
-    key = compute_checksum([sheet_data, sheet_name])
-    hit = _cache.get(key)
-    if hit is not None:
-        _cache.move_to_end(key)
-        return hit
-
-    con, columns, meta, build_ms = _build(sheet_data, sheet_name, profile)
-    meta = {**meta, "build_ms": round(build_ms, 1)}
-    _cache[key] = (con, columns, meta)
-    _cache.move_to_end(key)
-    while len(_cache) > CACHE_SIZE:
-        _, (old_con, _c, _m) = _cache.popitem(last=False)
-        try:
-            old_con.close()
-        except duckdb.Error:
-            pass
-    return _cache[key]
-
-
 # ── Validation ───────────────────────────────────────────────────────────────
 
 class UnsafeSQLError(ValueError):
-    """The model produced SQL that is not a single read-only SELECT."""
+    """The model produced SQL that is not a single statement of the kind
+    expected here (a read-only SELECT, or a write against the base table)."""
 
 
-def validate_sql(sql: str) -> str:
-    """Return the SQL if it is exactly one read-only SELECT, else raise.
+def is_write_sql(sql: str) -> bool:
+    """True when `sql` parses as a single UPDATE/DELETE/INSERT.
+
+    Used to ROUTE a model-written query — read vs write — before validating it.
+    Never a security check on its own: whichever way it routes, the statement
+    still goes through `validate_sql`, which is what actually enforces the
+    single-statement and target-table rules.
+    """
+    text = (sql or "").strip().rstrip(";").strip()
+    if not text:
+        return False
+    try:
+        statements = duckdb.extract_statements(text)
+    except duckdb.Error:
+        return False
+    return (
+        len(statements) == 1
+        and statements[0].type.name in _WRITE_TYPES
+    )
+
+
+def validate_sql(sql: str, allow_write: bool = False) -> str:
+    """Return the SQL if it is exactly one statement of the allowed kind.
+
+    `allow_write=False` (the default, and every read path): only a single
+    read-only SELECT.
+    `allow_write=True`: additionally permits ONE UPDATE / DELETE / INSERT, and
+    only against `WRITE_TABLE`. Writes are stored verbatim as a delta and
+    replayed on every projection rebuild, so the statement must be a complete,
+    self-contained recipe — which is exactly what this check enforces.
 
     Uses DuckDB's real parser rather than keyword matching — a regex blocklist
     both misses (`/*c*/DELETE`) and false-positives (a literal `'set'` inside a
@@ -248,10 +186,34 @@ def validate_sql(sql: str) -> str:
             f"expected exactly one statement, got {len(statements)} — "
             "send each query as a separate item instead"
         )
-    if statements[0].type != duckdb.StatementType.SELECT:
+
+    kind = statements[0].type.name
+    if kind in _WRITE_TYPES:
+        if not allow_write:
+            raise UnsafeSQLError(
+                f"only SELECT is allowed here (got {kind})."
+            )
+        # DDL and other statement types are excluded by the type check above;
+        # the leading keyword additionally rules out anything DuckDB happens to
+        # classify as a write but that does not read as one.
+        if not _WRITE_STARTS_OK.match(text):
+            raise UnsafeSQLError(
+                "a write must start with UPDATE, DELETE or INSERT"
+            )
+        target = _WRITE_TARGET.match(text)
+        if not target or target.group(1).lower() != WRITE_TABLE:
+            named = target.group(1) if target else "?"
+            raise UnsafeSQLError(
+                f"writes must target {WRITE_TABLE} (got {named!r}). "
+                f"Use the DISPLAY column names in double quotes, e.g. "
+                f'UPDATE {WRITE_TABLE} SET "Qty" = ... — every value there is '
+                f"text, so compare numbers with TRY_CAST."
+            )
+        return text
+
+    if kind != "SELECT":
         raise UnsafeSQLError(
-            f"only SELECT is allowed here (got {statements[0].type.name}). "
-            "To change the sheet, use a write action instead of SQL."
+            f"only SELECT is allowed here (got {kind})."
         )
     # PRAGMA and CALL parse as StatementType.SELECT; the leading keyword is
     # what separates a real query from them.
@@ -292,24 +254,6 @@ def _format_rows(cursor_desc, rows: list) -> str:
             "query or aggregate instead of listing.]"
         )
     return "\n".join(out)
-
-
-def run_queries(
-    sheet_data: Any,
-    sheet_name: Optional[str],
-    queries: list[dict],
-    profile: Optional[tuple] = None,
-) -> tuple[str, list[dict]]:
-    """Run a batch of model-written SELECTs against the projection.
-
-    Each item is {"purpose": str, "sql": str}. Every query is validated and
-    executed independently: one bad query returns its own error so the model
-    can retry just that one, instead of voiding the whole batch.
-
-    Returns (text_for_the_model, records_for_the_ui).
-    """
-    con, _columns, meta = get_projection(sheet_data, sheet_name, profile)
-    return _execute_queries(con, meta, queries)
 
 
 def _execute_queries(
@@ -361,10 +305,9 @@ def _execute_queries(
 
 
 # ── Base-file projection ─────────────────────────────────────────────────────
-# Same model-facing contract as the document projection — a typed table named
-# `sheet`, sanitized column names, `render_profiles`-ready stats — but the
-# SOURCE is a columnar Parquet base file, not the JSONB document. This is the
-# read path for storage_mode="base_file" sheets.
+# The model-facing contract: a typed table named `sheet`, sanitized column
+# names, and `render_profiles`-ready stats, built from a columnar Parquet base
+# file plus its delta log. This is the only read path there is.
 
 _base_cache: "OrderedDict[str, tuple]" = OrderedDict()
 
@@ -399,7 +342,14 @@ def _profile_base(
     taken: set[str] = set()
 
     for i, header in enumerate(headers):
-        sql_name = sanitize_name(header, taken, i)
+        # ONE NAME EVERYWHERE. `sql_name` used to be a sanitized alias
+        # (`Pos.No.` -> `pos_no`) so the model could write unquoted SQL. That
+        # gave every column TWO names — the alias on the read view, the real
+        # header on the write table — and the model reliably mixed them up,
+        # burning queries on `column "Pos.No." not found`. `headers` comes from
+        # DESCRIBE, so these names are already unique and already deduplicated
+        # at ingest; quoting is all they ever needed.
+        sql_name = header
         taken.add(sql_name)
         columns.append(_profile_one(con, table, header, sql_name, i))
 
@@ -569,6 +519,24 @@ def _apply_deltas(con: duckdb.DuckDBPyConnection, table: str, deltas: list[dict]
             name = p.get("name")
             if name:
                 con.execute(f'ALTER TABLE "{table}" ADD COLUMN "{name.replace(chr(34), chr(34) * 2)}" VARCHAR')
+        elif op == "sql":
+            # A model-written UPDATE/DELETE/INSERT, stored VERBATIM. Same
+            # principle as `transform` — the delta is the recipe, not the
+            # 100k results it produces — but with no fixed vocabulary: the
+            # statement itself is the capability. Validated against
+            # WRITE_TABLE before it was ever committed; re-validated here
+            # because replay executes whatever the log holds.
+            stmt = p.get("sql")
+            if stmt:
+                con.execute(validate_sql(stmt, allow_write=True))
+        elif op == "transform":
+            # Stores the OPERATION, not the result. A transform gives every row a
+            # different value, so recording 100k outputs in the payload would be
+            # absurd; recording `{column, fn, args}` is a few bytes and replays
+            # deterministically. Undo still just drops the batch.
+            col, fn = p.get("column"), p.get("fn")
+            if col and fn:
+                con.execute(update_sql(table, col, fn, p.get("args") or {}))
 
 
 def _stale_profile_headers(pending: list[dict]) -> Optional[set[str]]:
@@ -599,7 +567,11 @@ def _stale_profile_headers(pending: list[dict]) -> Optional[set[str]]:
         p = d.get("payload") or {}
         if op in ("delete", "insert"):
             return None
-        if op == "update":
+        if op in ("update", "transform"):
+            # Both rewrite values within ONE column and leave the row set alone,
+            # so only that column's profile is stale. A transform very often
+            # changes the column's TYPE (that is the point of `to_number`), which
+            # is exactly why it must be re-profiled rather than assumed.
             col = p.get("column")
             if not col:
                 return None
@@ -687,7 +659,7 @@ def _advance_profiles(
     columns: list[dict] = []
     taken: set[str] = set()
     for i, header in enumerate(effective):
-        sql_name = sanitize_name(header, taken, i)
+        sql_name = header      # one name everywhere — see _profile_base
         taken.add(sql_name)
         cached = by_header.get(header) if stale is not None and header not in stale else None
         if cached is not None:
@@ -846,3 +818,38 @@ def run_queries_base(
     """run_queries for base-file sheets, at the current delta version."""
     con, _columns, meta = get_base_projection(base_file_url, headers, sheet_name, deltas)
     return _execute_queries(con, meta, queries)
+
+
+def count_write_sql(
+    base_file_url: str,
+    headers: list[str],
+    sheet_name: Optional[str],
+    deltas: Optional[list[dict]],
+    sql: str,
+) -> int:
+    """Affected-row count for a model-written write, WITHOUT committing it.
+
+    Runs the real statement against the real table inside a transaction and
+    rolls it back. The count is therefore measured by the same statement that
+    will later be replayed — a preview cannot report one number and the commit
+    produce another, which is the failure mode the old preview-on-`_rows` /
+    replay-on-`base_raw` split actually had.
+
+    Rolling back also keeps the cached projection at its current delta version.
+    The write is committed by APPENDING THE DELTA, never by mutating here: if
+    this mutated the connection too, the next `_advance_base` would replay the
+    same statement onto an already-changed table and apply it twice.
+    """
+    text = validate_sql(sql, allow_write=True)
+    con, _columns, _meta = get_base_projection(
+        base_file_url, headers, sheet_name, deltas
+    )
+    con.execute("BEGIN TRANSACTION")
+    try:
+        row = con.execute(text).fetchone()
+        # UPDATE/DELETE/INSERT return a one-row count. ALTER returns nothing —
+        # report 1 (one schema change) rather than 0, which callers read as
+        # "nothing happened" and would surface as a phantom no-op.
+        return int(row[0]) if row else 1
+    finally:
+        con.execute("ROLLBACK")

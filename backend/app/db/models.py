@@ -57,20 +57,14 @@ class Sheet(Base):
     project_id = Column(UUID(as_uuid=True), ForeignKey("projects.id"))
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"))
     name = Column(String, nullable=True)
-    # Legacy whole-document blob. NULL for storage_mode="base_file" sheets —
-    # that path never builds a whole-workbook JSON (it is what made 100k-row
-    # imports die). Kept for existing "blob" sheets, which are untouched.
-    sheet_data = Column(JSONB, nullable=True) # entire Univer state (blob mode only)
     row_count = Column(Integer, nullable=True)
     col_count = Column(Integer, nullable=True)
 
     # ── Base-file storage (the columnar truth model) ──────────────────────
-    # "blob"      = legacy: the whole Univer document lives in sheet_data.
-    # "base_file" = new: values live in a columnar Parquet base file keyed by
-    #               a stable __rowid; DuckDB reads it; Univer renders a window.
-    # Every read path branches on this, so both modes coexist and no existing
-    # sheet changes behavior.
-    storage_mode = Column(String, nullable=False, server_default="blob")
+    # Values live in a columnar Parquet base file keyed by a stable __rowid;
+    # DuckDB reads it, Univer renders a window, and every change is an appended
+    # delta. This is the ONLY storage model — the legacy whole-document JSONB
+    # blob (`sheet_data` + `storage_mode`) was deleted on 2026-08-26 (D22).
     base_file_url = Column(String, nullable=True)   # opaque; see files/base_store.py
     base_row_count = Column(Integer, nullable=True) # declared grid height for the renderer
     # Ordered user columns: [{name, source_index}] — excludes __rowid. Lets the
@@ -110,28 +104,7 @@ class ChatMessage(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
     session = relationship("ChatSession", back_populates="messages")
-    version = relationship("SheetVersion", back_populates="message", uselist=False)
 
-
-class SheetVersion(Base):
-    """Point-in-time snapshot of sheet_data taken BEFORE an AI action executes.
-    Used for the 'Undo to this point' feature.
-    Max 50 versions per sheet are kept; older ones are cleaned up by a background job.
-    """
-    __tablename__ = "sheet_versions"
-
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    sheet_id = Column(UUID(as_uuid=True), ForeignKey("sheets.id"), index=True)
-    # Which AI message triggered this snapshot (the assistant message that followed)
-    message_id = Column(UUID(as_uuid=True), ForeignKey("chat_messages.id"), nullable=True)
-    # The state BEFORE the action ran. Either the full Univer sheet_data
-    # JSON (legacy rows + every ~10th checkpoint) or a delta payload marked
-    # {"__kind": "delta", ...} — see app/db/sheet_delta.py. Always read it
-    # through version_utils.materialize_version, never directly.
-    sheet_data = Column(JSONB, nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
-
-    message = relationship("ChatMessage", back_populates="version")
 
 class SheetDelta(Base):
     """Append-only change log for base-file sheets — the writable half of the

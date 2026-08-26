@@ -74,6 +74,15 @@ def write(base, deltas, action, params, seq_start):
     ]
 
 
+def sql_write(sql, seq_start):
+    """A model-written write, as it is now stored: the STATEMENT is the delta.
+
+    No projection needed to build it — that is the point. The old helper had to
+    resolve matching rowids up front; a SQL delta carries its own predicate.
+    """
+    return [{"seq": seq_start, "op": "sql", "payload": {"sql": sql}}]
+
+
 def shape(result):
     """Everything observable about a projection: the column profiles the model
     is shown, and the actual typed rows every query reads."""
@@ -101,23 +110,25 @@ def assert_equivalent(base, deltas, steps):
 # ── equivalence, per delta kind ─────────────────────────────────────────────
 
 def test_drop_column(base):
-    d1 = write(base, [], "delete_columns_where", {"header_names": ["Country"]}, 1)
+    d1 = sql_write('ALTER TABLE base_raw DROP COLUMN "Country"', 1)
     assert_equivalent(base, d1, [[], d1])
 
 
 def test_rename_column_renames_the_sql_name_too(base):
     """The bug this caught: a reused profile kept the OLD sql_name, so the same
     sheet had different column names depending on whether the cache was warm."""
-    d1 = write(base, [], "rename_header", {"index": 2, "value": "Nation"}, 1)
+    d1 = sql_write('ALTER TABLE base_raw RENAME COLUMN "Country" TO "Nation"', 1)
     assert_equivalent(base, d1, [[], d1])
     _con, columns, _ = warm(base, [[], d1])
-    assert [c["sql_name"] for c in columns][2] == "nation"
+    # Since 2026-08-26 the SQL name IS the column name — one name for reads and
+    # writes — so a rename must move both, and they cannot drift apart.
+    assert columns[2]["sql_name"] == "Nation"
+    assert columns[2]["header"] == "Nation"
 
 
 def test_update_one_column(base):
-    d1 = write(base, [], "set_cells_where",
-               {"column": "Country", "operator": "equals", "value": "India",
-                "target_column": "Vendor", "new_value": "REDACTED"}, 1)
+    d1 = sql_write(
+        'UPDATE base_raw SET "Vendor" = \'REDACTED\' WHERE "Country" = \'India\'', 1)
     assert_equivalent(base, d1, [[], d1])
 
 
@@ -128,10 +139,8 @@ def test_row_delete_can_flip_a_column_type_and_must_not_reuse_profiles(base):
     before = fresh(base, [])[1]
     assert next(c for c in before if c["header"] == "Qty")["sql_type"] == "VARCHAR"
 
-    d1 = write(base, [], "delete_rows_where",
-               {"column": "Qty", "operator": "equals", "value": "n/a"}, 1)
-    d2 = d1 + write(base, d1, "delete_rows_where",
-                    {"column": "Qty", "operator": "equals", "value": "pending"}, 2)
+    d1 = sql_write('DELETE FROM base_raw WHERE "Qty" = \'n/a\'', 1)
+    d2 = d1 + sql_write('DELETE FROM base_raw WHERE "Qty" = \'pending\'', 2)
 
     assert_equivalent(base, d2, [[], d1, d2])
     after = warm(base, [[], d1, d2])[1]
@@ -146,19 +155,17 @@ def test_append_rows(base):
 def test_leading_zero_column_stays_text_through_an_advance(base):
     """"007" is an identifier, not 7. The leading-zero veto must survive a
     reused profile just as it survives a fresh one."""
-    d1 = write(base, [], "delete_columns_where", {"header_names": ["Country"]}, 1)
+    d1 = sql_write('ALTER TABLE base_raw DROP COLUMN "Country"', 1)
     _con, columns, _ = warm(base, [[], d1])
     assert next(c for c in columns if c["header"] == "Code")["sql_type"] == "VARCHAR"
 
 
 def test_a_long_chain_of_mixed_writes_stays_equivalent(base):
-    d1 = write(base, [], "rename_header", {"index": 0, "value": "Supplier"}, 1)
-    d2 = d1 + write(base, d1, "set_cells_where",
-                    {"column": "Country", "operator": "equals", "value": "USA",
-                     "target_column": "Supplier", "new_value": "US-VENDOR"}, 2)
-    d3 = d2 + write(base, d2, "delete_columns_where", {"header_names": ["Code"]}, 3)
-    d4 = d3 + write(base, d3, "delete_rows_where",
-                    {"column": "Country", "operator": "equals", "value": "UK"}, 4)
+    d1 = sql_write('ALTER TABLE base_raw RENAME COLUMN "Vendor" TO "Supplier"', 1)
+    d2 = d1 + sql_write(
+        'UPDATE base_raw SET "Supplier" = \'US-VENDOR\' WHERE "Country" = \'USA\'', 2)
+    d3 = d2 + sql_write('ALTER TABLE base_raw DROP COLUMN "Code"', 3)
+    d4 = d3 + sql_write('DELETE FROM base_raw WHERE "Country" = \'UK\'', 4)
     assert_equivalent(base, d4, [[], d1, d2, d3, d4])
 
 
@@ -167,7 +174,7 @@ def test_a_long_chain_of_mixed_writes_stays_equivalent(base):
 def test_undo_rebuilds_rather_than_serving_the_advanced_projection(base):
     """Undo DELETES the last batch; the version goes backwards and a forward
     walk cannot reproduce it."""
-    d1 = write(base, [], "delete_columns_where", {"header_names": ["Country"]}, 1)
+    d1 = sql_write('ALTER TABLE base_raw DROP COLUMN "Country"', 1)
     warm(base, [[], d1])
     assert P._base_cache[base[0]][1] == 1
 
@@ -177,7 +184,7 @@ def test_undo_rebuilds_rather_than_serving_the_advanced_projection(base):
 
 
 def test_an_unbridgeable_gap_rebuilds(base):
-    d1 = write(base, [], "delete_columns_where", {"header_names": ["Country"]}, 1)
+    d1 = sql_write('ALTER TABLE base_raw DROP COLUMN "Country"', 1)
     warm(base, [[], d1])
     # Cache at v1; a list whose oldest seq is 5 cannot follow it.
     faked = [{"seq": 5, "op": "drop_column", "payload": {"column": "Code"}}]
@@ -215,7 +222,7 @@ def test_chained_renames_resolve_to_the_final_name(base):
 
 
 def test_cache_holds_one_entry_per_base_file(base):
-    d1 = write(base, [], "delete_columns_where", {"header_names": ["Country"]}, 1)
+    d1 = sql_write('ALTER TABLE base_raw DROP COLUMN "Country"', 1)
     warm(base, [[], d1])
     get_base_projection(base[0], base[1], "S", [])
     get_base_projection(base[0], base[1], "S", d1)

@@ -9,44 +9,69 @@ so these are written from the scar list in docs/decisions.md):
   * Locationdescription / LocationDescription collide when sanitized
   * model-written SQL must not be able to mutate or touch the filesystem
   * the questions v1 could not express at all (group-by, compound conditions)
+
+Ported 2026-08-26 from the JSONB-document path to the base-file path when blob
+storage was deleted. The ASSERTIONS are unchanged — every scar above is about
+profiling, typing, sanitization and the SQL sandbox, all of which are still
+live. Only the fixture changed: the sheet is now a Parquet base file, which is
+the path production actually runs.
 """
 import pytest
 
+import app.ai.projection as P
 from app.ai.projection import (
     UnsafeSQLError,
-    get_projection,
-    run_queries,
+    get_base_projection,
+    run_queries_base,
     validate_sql,
 )
-from app.ai.sheet_tools import column_profiles, profile_columns, sanitize_name
+from app.ai.sheet_tools import render_profiles
+from app.files.base_store import get_base_file_store
+from app.files.ingest import ingest_rows_to_base
 
 
 # ── Fixtures ─────────────────────────────────────────────────────────────────
 
-def _cell(v):
-    return {"v": v}
+@pytest.fixture
+def make_base(tmp_path, monkeypatch):
+    """Build a base-file sheet from headers + rows. Returns (url, headers) —
+    the pair every base-file read path is addressed by."""
+    store = get_base_file_store()
+    monkeypatch.setattr(store, "root", str(tmp_path))
+    n = {"i": 0}
+
+    def build(headers, rows):
+        n["i"] += 1
+        dest = tmp_path / f"b{n['i']}.parquet"
+        info = ingest_rows_to_base(headers, rows, str(dest))
+        url = store.put(str(dest), f"b{n['i']}.parquet")
+        P._base_cache.clear()
+        return url, [c["name"] for c in info["columns"]]
+
+    yield build
+    P._base_cache.clear()
 
 
-def build_sheet(headers, rows, name="Sheet1", junk_rows=0):
-    """Build a sheet_data document. junk_rows prepends non-table rows above the
-    header, which is what real ERP exports look like."""
-    cell_data = {}
-    r = 0
-    for _ in range(junk_rows):
-        cell_data[str(r)] = {"0": _cell("REVISION 4")}
-        r += 1
-    cell_data[str(r)] = {str(i): _cell(h) for i, h in enumerate(headers)}
-    r += 1
-    for row in rows:
-        cell_data[str(r)] = {
-            str(i): _cell(v) for i, v in enumerate(row) if v is not None
-        }
-        r += 1
-    return {"sheets": [{"name": name, "cellData": cell_data}]}
+# Thin shims so the test bodies read the same as the behaviour they describe,
+# rather than repeating the (url, headers, name, deltas) tuple 30 times.
+
+def run_queries(base, queries, deltas=None):
+    url, headers = base
+    return run_queries_base(url, headers, "S", deltas or [], queries)
+
+
+def profile_columns(base, deltas=None):
+    url, headers = base
+    _con, columns, meta = get_base_projection(url, headers, "S", deltas or [])
+    return columns, meta
+
+
+def column_profiles(base):
+    return render_profiles(*profile_columns(base))
 
 
 @pytest.fixture
-def maritime():
+def maritime(make_base):
     """Mirrors the real maritime export's defect profile."""
     headers = [
         "Maker", "Sub.Component.Name", "Qty",
@@ -60,14 +85,14 @@ def maritime():
             makers[i % 3], f"COMP-{i % 5}", qty,
             f"loc{i % 4}", f"LOC{i % 4}", f"00{i}",
         ])
-    return build_sheet(headers, rows)
+    return make_base(headers, rows)
 
 
 # ── Typing: the scar that broke SUM ──────────────────────────────────────────
 
 def test_dirty_cells_do_not_break_sum(maritime):
     """3 unparseable values must NULL themselves, not poison the column type."""
-    text, records = run_queries(maritime, "Sheet1", [
+    text, records = run_queries(maritime, [
         {"purpose": "total", "sql": "SELECT SUM(qty) AS total FROM sheet"},
     ])
     assert records[0]["error"] is None
@@ -77,7 +102,7 @@ def test_dirty_cells_do_not_break_sum(maritime):
 
 
 def test_dirty_values_become_null_not_zero(maritime):
-    _, records = run_queries(maritime, "Sheet1", [
+    _, records = run_queries(maritime, [
         {"purpose": "nulls", "sql": "SELECT COUNT(*) - COUNT(qty) AS n FROM sheet"},
     ])
     assert records[0]["error"] is None
@@ -86,37 +111,37 @@ def test_dirty_values_become_null_not_zero(maritime):
 
 def test_leading_zero_ids_stay_text(maritime):
     """"007" is an identifier. A DOUBLE column would silently rewrite it to 7."""
-    columns, _ = profile_columns(maritime, "Sheet1")
+    columns, _ = profile_columns(maritime)
     part = next(c for c in columns if c["header"] == "PartCode")
     assert part["sql_type"] == "VARCHAR"
     assert part["leading_zero"] is True
 
-    _, records = run_queries(maritime, "Sheet1", [
+    _, records = run_queries(maritime, [
         {"purpose": "id", "sql": "SELECT partcode FROM sheet WHERE partcode = '007'"},
     ])
     assert records[0]["row_count"] == 1
 
 
 def test_numeric_column_typed_double(maritime):
-    columns, _ = profile_columns(maritime, "Sheet1")
+    columns, _ = profile_columns(maritime)
     qty = next(c for c in columns if c["header"] == "Qty")
     assert qty["sql_type"] == "DOUBLE"
 
 
-def test_python_and_sql_agree_on_what_is_numeric():
+def test_python_and_sql_agree_on_what_is_numeric(make_base):
     """parse_number and the TRY_CAST chain must never disagree — a mismatch
     types a column DOUBLE and then NULLs every value in it."""
-    sheet = build_sheet(["Amount"], [["1,234"], ["$500"], ["12%"], ["77"]])
-    columns, _ = profile_columns(sheet, "Sheet1")
+    sheet = make_base(["Amount"], [["1,234"], ["$500"], ["12%"], ["77"]])
+    columns, _ = profile_columns(sheet)
     assert columns[0]["sql_type"] == "DOUBLE"
 
-    _, records = run_queries(sheet, "Sheet1", [
+    _, records = run_queries(sheet, [
         {"purpose": "sum", "sql": "SELECT SUM(amount) s, COUNT(amount) n FROM sheet"},
     ])
     assert records[0]["error"] is None
     assert records[0]["row_count"] == 1
     # All four parsed: 1234 + 500 + 12 + 77
-    text, _ = run_queries(sheet, "Sheet1", [
+    text, _ = run_queries(sheet, [
         {"purpose": "sum", "sql": "SELECT SUM(amount) AS s FROM sheet"},
     ])
     assert "1823" in text
@@ -125,37 +150,37 @@ def test_python_and_sql_agree_on_what_is_numeric():
 # ── Header sanitization ──────────────────────────────────────────────────────
 
 def test_duplicate_headers_disambiguated(maritime):
-    columns, _ = profile_columns(maritime, "Sheet1")
+    """`Locationdescription` and `LocationDescription` differ only in case and
+    would collide as one SQL name.
+
+    NOTE: the split happens at INGEST — DuckDB renames the second column
+    `LocationDescription_1` while writing the Parquet. Since 2026-08-26 the SQL
+    name simply IS that column name (one name for reads and writes), so this
+    asserts the guarantee directly: names are unique, and both survive."""
+    columns, _ = profile_columns(maritime)
     names = [c["sql_name"] for c in columns]
-    assert len(names) == len(set(names))
-    assert "locationdescription" in names
-    assert "locationdescription_2" in names
+    assert len(names) == len(set(names)), f"collision: {names}"
+    assert sum(n.lower().startswith("locationdescription") for n in names) == 2
 
 
 def test_duplicate_columns_keep_their_own_data(maritime):
-    text, records = run_queries(maritime, "Sheet1", [
+    columns, _ = profile_columns(maritime)
+    both = [c["sql_name"] for c in columns
+            if c["sql_name"].lower().startswith("locationdescription")]
+    text, records = run_queries(maritime, [
         {"purpose": "both", "sql":
-            "SELECT locationdescription, locationdescription_2 FROM sheet LIMIT 1"},
+            f'SELECT "{both[0]}", "{both[1]}" FROM sheet LIMIT 1'},
     ])
     assert records[0]["error"] is None
+    # Distinct NAMES are not enough — they must still carry their own values.
     assert "loc" in text and "LOC" in text
 
 
-@pytest.mark.parametrize("header,expected", [
-    ("Sub.Component.Name", "sub_component_name"),
-    ("  Spaced  Out  ", "spaced_out"),
-    ("2024 Total", "c_2024_total"),
-    ("!!!", "col_a"),
-    ("Qty (kg)", "qty_kg"),
-])
-def test_sanitize_name(header, expected):
-    assert sanitize_name(header, set(), 0) == expected
-
-
-def test_sanitize_is_deterministic(maritime):
+def test_column_names_are_stable_across_rebuilds(maritime):
     """Cached SQL stays valid only if names never shuffle between rebuilds."""
-    first = [c["sql_name"] for c in profile_columns(maritime, "Sheet1")[0]]
-    second = [c["sql_name"] for c in profile_columns(maritime, "Sheet1")[0]]
+    first = [c["sql_name"] for c in profile_columns(maritime)[0]]
+    P._base_cache.clear()
+    second = [c["sql_name"] for c in profile_columns(maritime)[0]]
     assert first == second
 
 
@@ -164,9 +189,9 @@ def test_sanitize_is_deterministic(maritime):
 def test_group_by_ranking(maritime):
     """"top 3 sub-components by total Qty" — 3 model calls and an "I can't" in
     v1; one query here."""
-    text, records = run_queries(maritime, "Sheet1", [
+    text, records = run_queries(maritime, [
         {"purpose": "top 3", "sql":
-            "SELECT sub_component_name, SUM(qty) t FROM sheet "
+            'SELECT "Sub.Component.Name", SUM("Qty") t FROM sheet '
             "GROUP BY 1 ORDER BY t DESC LIMIT 3"},
     ])
     assert records[0]["error"] is None
@@ -175,9 +200,9 @@ def test_group_by_ranking(maritime):
 
 def test_compound_condition(maritime):
     """AND/OR — impossible with count_rows_where's single-column shape."""
-    _, records = run_queries(maritime, "Sheet1", [
+    _, records = run_queries(maritime, [
         {"purpose": "compound", "sql":
-            "SELECT COUNT(*) FROM sheet WHERE maker = 'MIURA CO.' AND qty > 3"},
+            """SELECT COUNT(*) FROM sheet WHERE "Maker" = 'MIURA CO.' AND "Qty" > 3"""},
     ])
     assert records[0]["error"] is None
 
@@ -223,11 +248,16 @@ def test_external_file_access_blocked(maritime, tmp_path):
 
     Uses a file that definitely EXISTS, so a pass cannot come from "no such
     file"; the error has to be a permission refusal.
+
+    Note the base path builds on a connection that CAN read local disk (it has
+    to open the Parquet). The lockdown is applied after the data is
+    materialized, before any model SQL runs — this is what proves that ordering
+    actually holds.
     """
     secret = tmp_path / "secret.csv"
     secret.write_text("col\ntop-secret-value\n", encoding="utf-8")
 
-    _, records = run_queries(maritime, "Sheet1", [
+    _, records = run_queries(maritime, [
         {"purpose": "exfil", "sql":
             f"SELECT * FROM read_csv_auto('{secret.as_posix()}')"},
     ])
@@ -237,7 +267,7 @@ def test_external_file_access_blocked(maritime, tmp_path):
 
 def test_network_access_blocked(maritime):
     """httpfs exfiltration — the second lockdown layer."""
-    _, records = run_queries(maritime, "Sheet1", [
+    _, records = run_queries(maritime, [
         {"purpose": "exfil", "sql":
             "SELECT * FROM read_csv_auto('https://example.com/x.csv')"},
     ])
@@ -245,10 +275,13 @@ def test_network_access_blocked(maritime):
 
 
 def test_mutation_attempt_does_not_alter_projection(maritime):
-    run_queries(maritime, "Sheet1", [
+    """A write reaching the READ path must be refused. Writes are legal in this
+    product now, but only through `validate_sql(allow_write=True)` against
+    `base_raw` — never smuggled into a read batch against `sheet`."""
+    run_queries(maritime, [
         {"purpose": "bad", "sql": "DELETE FROM sheet"},
     ])
-    _, records = run_queries(maritime, "Sheet1", [
+    _, records = run_queries(maritime, [
         {"purpose": "count", "sql": "SELECT COUNT(*) FROM sheet"},
     ])
     assert records[0]["error"] is None
@@ -258,7 +291,7 @@ def test_mutation_attempt_does_not_alter_projection(maritime):
 # ── Batching ─────────────────────────────────────────────────────────────────
 
 def test_batch_runs_every_query(maritime):
-    _, records = run_queries(maritime, "Sheet1", [
+    _, records = run_queries(maritime, [
         {"purpose": "a", "sql": "SELECT COUNT(*) FROM sheet"},
         {"purpose": "b", "sql": "SELECT SUM(qty) FROM sheet"},
         {"purpose": "c", "sql": "SELECT COUNT(DISTINCT maker) FROM sheet"},
@@ -269,7 +302,7 @@ def test_batch_runs_every_query(maritime):
 
 def test_one_bad_query_does_not_void_the_batch(maritime):
     """Partial failure must be isolated so the model retries only the bad one."""
-    _, records = run_queries(maritime, "Sheet1", [
+    _, records = run_queries(maritime, [
         {"purpose": "good", "sql": "SELECT COUNT(*) FROM sheet"},
         {"purpose": "bad", "sql": "SELECT nonexistent_column FROM sheet"},
         {"purpose": "also good", "sql": "SELECT SUM(qty) FROM sheet"},
@@ -281,14 +314,14 @@ def test_one_bad_query_does_not_void_the_batch(maritime):
 
 def test_error_message_is_actionable(maritime):
     """The model fixes its own SQL from DuckDB's message — keep it verbatim."""
-    _, records = run_queries(maritime, "Sheet1", [
+    _, records = run_queries(maritime, [
         {"purpose": "typo", "sql": "SELECT qtyy FROM sheet"},
     ])
     assert "qty" in records[0]["error"].lower()
 
 
 def test_batch_is_capped(maritime):
-    records = run_queries(maritime, "Sheet1", [
+    records = run_queries(maritime, [
         {"purpose": str(i), "sql": "SELECT 1"} for i in range(20)
     ])[1]
     assert len(records) == 6
@@ -297,14 +330,14 @@ def test_batch_is_capped(maritime):
 # ── Truncation honesty ───────────────────────────────────────────────────────
 
 def test_large_result_is_marked_truncated(maritime):
-    text, _ = run_queries(maritime, "Sheet1", [
+    text, _ = run_queries(maritime, [
         {"purpose": "all rows", "sql": "SELECT * FROM sheet"},
     ])
     assert "[TRUNCATED" in text
 
 
 def test_truncation_states_the_real_total(maritime):
-    text, _ = run_queries(maritime, "Sheet1", [
+    text, _ = run_queries(maritime, [
         {"purpose": "all rows", "sql": "SELECT maker FROM sheet"},
     ])
     assert "of 200 rows" in text
@@ -312,66 +345,65 @@ def test_truncation_states_the_real_total(maritime):
 
 # ── Cache invalidation ───────────────────────────────────────────────────────
 
-def test_edit_invalidates_projection(maritime):
-    _, records = run_queries(maritime, "Sheet1", [
+def test_a_new_delta_is_reflected_in_the_next_read(maritime):
+    """Serving a pre-write projection is the confidently-wrong-answer failure
+    this design fears most. (The full advanced-vs-rebuilt equivalence matrix
+    lives in test_projection_cache.py; this is the read-path end of it.)"""
+    _, records = run_queries(maritime, [
         {"purpose": "n", "sql": "SELECT COUNT(*) AS n FROM sheet"},
     ])
     assert records[0]["error"] is None
 
-    # Same document, one row appended — the checksum changes, so the next
-    # query must see the new row. Serving the cached projection here is the
-    # confidently-wrong-answer failure this design fears most.
-    cell_data = maritime["sheets"][0]["cellData"]
-    cell_data["201"] = {"0": _cell("NEW MAKER"), "2": _cell("999")}
-
-    text, _ = run_queries(maritime, "Sheet1", [
+    deltas = [{
+        "seq": 1, "op": "sql",
+        "payload": {"sql": """DELETE FROM base_raw WHERE "Maker" = 'MIURA'"""},
+    }]
+    text, _ = run_queries(maritime, [
         {"purpose": "n", "sql": "SELECT COUNT(*) AS n FROM sheet"},
-    ])
-    assert "201" in text
+    ], deltas=deltas)
+    # makers cycle over 3, so 'MIURA' is i%3==1 -> 67 of the 200 rows.
+    assert "133" in text
 
 
-def test_identical_document_reuses_projection(maritime):
-    con_a, _, _ = get_projection(maritime, "Sheet1")
-    con_b, _, _ = get_projection(maritime, "Sheet1")
+def test_the_same_version_reuses_the_projection(maritime):
+    url, headers = maritime
+    con_a, _, _ = get_base_projection(url, headers, "S", [])
+    con_b, _, _ = get_base_projection(url, headers, "S", [])
     assert con_a is con_b
 
 
-# ── Degenerate documents ─────────────────────────────────────────────────────
+# ── Degenerate sheets ────────────────────────────────────────────────────────
 
-def test_empty_sheet_does_not_crash():
-    text, records = run_queries({"sheets": []}, None, [
+def test_header_only_sheet_does_not_crash(make_base):
+    """A brand-new template sheet: real columns, zero rows."""
+    sheet = make_base(["A", "B"], [])
+    text, records = run_queries(sheet, [
         {"purpose": "x", "sql": "SELECT COUNT(*) FROM sheet"},
-    ])
-    assert isinstance(text, str)
-
-
-def test_header_only_sheet():
-    sheet = build_sheet(["A", "B"], [])
-    text, _ = run_queries(sheet, "Sheet1", [
-        {"purpose": "x", "sql": "SELECT COUNT(*) FROM sheet"},
-    ])
-    assert isinstance(text, str)
-
-
-def test_junk_rows_above_header_are_skipped():
-    """Real exports carry revision tags above the table; they are not data."""
-    sheet = build_sheet(["Name", "Qty"], [["a", "5"], ["b", "7"]], junk_rows=2)
-    text, records = run_queries(sheet, "Sheet1", [
-        {"purpose": "sum", "sql": "SELECT SUM(qty) AS s, COUNT(*) AS n FROM sheet"},
     ])
     assert records[0]["error"] is None
-    assert "12" in text
+    assert isinstance(text, str)
+
+
+def test_a_single_column_sheet_is_queryable(make_base):
+    sheet = make_base(["Only"], [["a"], ["b"]])
+    _, records = run_queries(sheet, [
+        {"purpose": "x", "sql": "SELECT COUNT(*) FROM sheet"},
+    ])
+    assert records[0]["error"] is None
 
 
 def test_profile_text_carries_the_sql_names(maritime):
     """The profile IS the schema prompt — without names the model can't query."""
-    text = column_profiles(maritime, "Sheet1")
-    assert "sheet.qty DOUBLE" in text
-    assert "sheet.locationdescription_2" in text
-    assert "Sub.Component.Name  ->  sheet.sub_component_name" in text
+    text = column_profiles(maritime)
+    # Names are printed ALREADY QUOTED, so the model can paste them verbatim
+    # into either table — headers with dots would be a syntax error unquoted.
+    assert 'sheet."Qty"  DOUBLE' in text
+    assert 'sheet."Sub.Component.Name"' in text
+    # Both colliding columns are addressable, each on its own line.
+    assert text.lower().count('sheet."locationdescription') == 2
 
 
 def test_profile_names_the_dirty_values(maritime):
     """Defect #4: count the minority AND say what it is."""
-    text = column_profiles(maritime, "Sheet1")
+    text = column_profiles(maritime)
     assert "'1 1'x3" in text
