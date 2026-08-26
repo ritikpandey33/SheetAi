@@ -333,6 +333,19 @@ async def write_sql(ctx: RunContext[SheetDeps], purpose: str, sql: str) -> str:
         ctx.deps.counted[call_id] = (statement, purpose, count)
         ctx.deps.schema_change[call_id] = statement.lstrip()[:5].upper() == "ALTER"
 
+    # A statement that changes nothing must never reach the user. Asking them to
+    # approve a no-op, then reporting "Done — 0 row(s). You can undo this.",
+    # spends their attention and writes a delta for nothing. The deleted
+    # `transform_column` refused a no-op for exactly this reason; the guard was
+    # lost with the vocabulary and has to live here now.
+    #
+    # Told plainly, the model moves on to the next step instead of retrying.
+    if count == 0:
+        return (
+            f"NO-OP: {purpose} would change 0 rows — the values are already in "
+            f"that form. Not proposed. Move on to the next step."
+        )
+
     if not ctx.tool_call_approved:
         raise ApprovalRequired()
 

@@ -193,3 +193,18 @@ def test_a_sheet_stores_format_rules_not_cells():
     re-evaluated against whatever rows are on screen."""
     from app.db.models import Sheet
     assert "format_rules" in Sheet.__mapper__.attrs.keys()
+
+
+def test_a_write_that_changes_nothing_is_not_proposed():
+    """Observed live: the agent proposed a canonicalisation, the user approved
+    it, and it affected 0 rows — leaving a delta for nothing, a "Done" for work
+    not done, and an Undo button for a change that never happened.
+
+    The deleted `transform_column` refused a no-op for exactly this reason. The
+    guard was lost with the write vocabulary; it lives here now."""
+    deps = _Deps(counted={"call_1": ('UPDATE base_raw SET "a" = "a"', "tidy a", 0)})
+    ctx = _Ctx(deps=deps, tool_call_id="call_1", tool_call_approved=False)
+
+    out = asyncio.run(A.write_sql(ctx, "tidy a", 'UPDATE base_raw SET "a" = "a"'))
+    assert out.startswith("NO-OP")
+    assert not deps.committed, "a no-op must not commit a delta"

@@ -425,6 +425,17 @@ async def ai_chat(
                                 cur_deltas,
                                 stmt,
                             )
+                            # A statement that changes nothing gets no delta and
+                            # no "Done". Committing it would leave an undo entry
+                            # for something that never happened, and report
+                            # success for work not done — the same reason the
+                            # deleted transform_column refused a no-op.
+                            if count == 0:
+                                parts.append(
+                                    f"NO-OP — {purpose}: nothing matched, so "
+                                    f"nothing was changed."
+                                )
+                                continue
                             summary = f"{purpose} — {count:,} row(s) affected"
                             # The delta stores the STATEMENT, not the rows it
                             # touched: a whole-column update is a few bytes
