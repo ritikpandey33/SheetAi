@@ -149,6 +149,9 @@ export const ChatPanel = ({
   const [agentMode, setAgentMode] = useState(false);
   const [skipped, setSkipped] = useState<Set<string>>(new Set());
   const [approvingId, setApprovingId] = useState<string | null>(null);
+  // Live progress for the goal run in flight. A goal takes ~30s across several
+  // model calls; without this the panel looks frozen.
+  const [steps, setSteps] = useState<string[]>([]);
   // Document context attached to THIS conversation (persisted per-session)
   const [docContext, setDocContext] = useState<{ filename: string; markdown: string } | null>(null);
 
@@ -390,15 +393,58 @@ export const ChatPanel = ({
   });
 
   const runAgent = useCallback(async (goal: string) => {
+    setSteps([]);
     try {
-      const res = await api.post(`/api/sheets/${sheetId}/agent`, { goal });
-      setMessages((prev) => [...prev, agentMsg(res.data)]);
-      if (res.data.data_changed) onDataChanged?.();
+      // Streamed, so the user sees what it is doing. Plain fetch rather than
+      // axios: this is a byte stream, not a JSON body.
+      const res = await fetch(`/api/sheets/${sheetId}/agent/stream`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(localStorage.getItem('token')
+            ? { Authorization: `Bearer ${localStorage.getItem('token')}` }
+            : {}),
+        },
+        body: JSON.stringify({ goal }),
+      });
+      if (!res.ok || !res.body) throw new Error(`Agent request failed (${res.status})`);
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let finished = false;
+
+      while (!finished) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        // Events are separated by a blank line; the last chunk may be partial.
+        const chunks = buf.split('\n\n');
+        buf = chunks.pop() ?? '';
+        for (const chunk of chunks) {
+          const line = chunk.split('\n').find((l) => l.startsWith('data: '));
+          if (!line) continue;
+          const ev = JSON.parse(line.slice(6));
+          if (ev.type === 'step') {
+            setSteps((prev) => [...prev, [ev.label, ev.detail].filter(Boolean).join(' — ')]);
+          } else if (ev.type === 'step_failed') {
+            setSteps((prev) => [...prev, `⚠ ${ev.detail}`]);
+          } else if (ev.type === 'error') {
+            throw new Error(ev.detail);
+          } else if (ev.type === 'done') {
+            setMessages((prev) => [...prev, agentMsg(ev.turn)]);
+            if (ev.turn.data_changed) onDataChanged?.();
+            finished = true;
+          }
+        }
+      }
     } catch (err: any) {
       setMessages((prev) => [...prev, {
         id: crypto.randomUUID(), role: 'assistant', isError: true,
         content: `Agent run failed: ${err.response?.data?.detail || err.message}`,
       }]);
+    } finally {
+      setSteps([]);
     }
   }, [sheetId, onDataChanged]);
 
@@ -872,9 +918,28 @@ export const ChatPanel = ({
               </div>
             )}
             {isRunning && !isExtracting && (
-              <div className="flex items-center gap-1.5 text-[11px] italic text-text-muted px-1">
-                <span className="animate-pulse">●</span>
-                SheetAI is thinking…
+              <div className="px-1">
+                <div className="flex items-center gap-1.5 text-[11px] italic text-text-muted">
+                  <span className="animate-pulse">●</span>
+                  {steps.length ? 'Working…' : 'SheetAI is thinking…'}
+                </div>
+                {/* What it is actually doing. A goal run takes ~30s across
+                    several model calls; silence for that long reads as hung. */}
+                {steps.length > 0 && (
+                  <ol className="mt-1 flex flex-col gap-0.5 border-l border-border pl-2">
+                    {steps.map((s, i) => (
+                      <li
+                        key={i}
+                        className={`text-[10.5px] ${
+                          i === steps.length - 1 ? 'text-text-primary' : 'text-text-muted'
+                        }`}
+                      >
+                        {i === steps.length - 1 ? '▸ ' : '✓ '}
+                        {s}
+                      </li>
+                    ))}
+                  </ol>
+                )}
               </div>
             )}
             <div ref={bottomRef} />

@@ -1,6 +1,8 @@
 import asyncio
 import logging
+import json
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -228,3 +230,53 @@ async def sheet_agent_resume(
     except Exception as e:
         logger.exception("agent resume failed")
         raise HTTPException(status_code=502, detail=f"Agent resume failed: {e}")
+
+
+def _sse(event: dict) -> str:
+    """One server-sent event. The blank line after the payload is what tells the
+    browser the event is complete — omit it and nothing is delivered."""
+    return "data: " + json.dumps(event) + "\n\n"
+
+
+@router.post("/{sheet_id}/agent/stream")
+async def sheet_agent_stream(
+    sheet_id: UUID,
+    body: AgentStartRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Same as POST /agent, but reports progress while it works.
+
+    A goal takes several model calls. Returning nothing until the last one
+    finishes makes a working run indistinguishable from a hung one — which is
+    the whole reason this exists, not the streaming of prose.
+
+    Server-sent events. Each line is one of ours: {"type": "step"|"step_failed"
+    |"done"|"error"}. `done` carries the same AgentTurn the non-streaming
+    endpoint returns, so the client has one shape to handle either way.
+    """
+    sheet = await _base_sheet_or_404(sheet_id, current_user, db)
+    headers = [c.get("name") for c in (sheet.base_col_schema or [])]
+
+    async def events():
+        try:
+            async for ev in sheet_agent.stream(
+                body.goal,
+                sheet_id=sheet.id,
+                base_file_url=sheet.base_file_url,
+                headers=headers,
+                sheet_name=sheet.name or "Sheet",
+                db=db,
+            ):
+                yield _sse(ev)
+        except Exception as e:                    # a failure must not just stop
+            logger.exception("agent stream failed")
+            yield _sse({"type": "error", "detail": str(e)})
+
+    return StreamingResponse(
+        events(),
+        media_type="text/event-stream",
+        # Without this a proxy will buffer the whole response and the streaming
+        # is silently undone.
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )

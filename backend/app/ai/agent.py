@@ -438,6 +438,70 @@ def _turn(result: Any, deps: SheetDeps) -> AgentTurn:
     )
 
 
+async def stream(
+    goal: str,
+    *,
+    sheet_id: uuid.UUID,
+    base_file_url: str,
+    headers: list[str],
+    sheet_name: str,
+    db: AsyncSession,
+):
+    """Run a goal, yielding progress as OUR OWN events, then the final turn.
+
+    A goal takes several model calls. Without this the user waits in silence and
+    reasonably concludes it has hung.
+
+    Every event is translated into a plain dict here. Nothing from `pydantic_ai`
+    reaches the API layer or the browser — that is the line that keeps the
+    driver swappable, and skipping it is exactly how a UI ends up welded to a
+    library's internal shapes.
+    """
+    from pydantic_ai.messages import FunctionToolCallEvent, FunctionToolResultEvent
+
+    deps = SheetDeps(
+        sheet_id=sheet_id, base_file_url=base_file_url, headers=headers,
+        sheet_name=sheet_name, db=db,
+    )
+
+    # Readable labels: the user sees what it is DOING, not a tool name.
+    doing = {
+        "read_sql": "Looking at the data",
+        "write_sql": "Preparing a change",
+        "write_plan": "Working out a plan",
+        "update_task_status": "Updating the plan",
+        "read_plan": "Checking the plan",
+    }
+
+    async with agent.run_stream_events(
+        goal,
+        deps=deps,
+        output_type=[AgentReply, DeferredToolRequests],
+        usage_limits=UsageLimits(request_limit=MAX_REQUESTS),
+        model_settings=_settings(),
+    ) as handle:
+        async for event in handle:
+            if isinstance(event, FunctionToolCallEvent):
+                name = event.part.tool_name
+                args = event.part.args if isinstance(event.part.args, dict) else {}
+                yield {
+                    "type": "step",
+                    "label": doing.get(name, name),
+                    # `purpose` is the model's own readable description of the
+                    # query — far better progress text than a tool name.
+                    "detail": str(args.get("purpose") or "")[:160],
+                }
+            elif isinstance(event, FunctionToolResultEvent):
+                content = getattr(event, "content", "")
+                if isinstance(content, str) and content.startswith(("REJECTED", "FAILED")):
+                    yield {"type": "step_failed", "detail": content[:200]}
+
+        result = handle.result
+
+    turn = _turn(result, deps)
+    yield {"type": "done", "turn": turn.model_dump(mode="json")}
+
+
 async def start(
     goal: str,
     *,

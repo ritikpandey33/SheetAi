@@ -149,3 +149,26 @@ def test_a_pending_write_carries_the_measured_count():
 def test_a_run_cap_is_set():
     """An agent multiplies model calls against a reactive turn's two."""
     assert A.MAX_REQUESTS > 0
+
+
+# ── Streaming ───────────────────────────────────────────────────────────────
+
+def test_an_sse_event_ends_with_a_blank_line():
+    """The blank line is what tells the browser an event is complete. Without
+    it the stream delivers nothing and the UI looks hung — which is the exact
+    failure streaming exists to prevent."""
+    from app.api.sheets import _sse
+    out = _sse({"type": "step", "label": "Looking at the data"})
+    assert out.startswith("data: ")
+    assert out.endswith("\n\n")
+    assert "\n" not in out[6:-2], "a newline inside the payload would split the event"
+
+
+def test_stream_events_carry_no_library_types():
+    """Same boundary as AgentTurn: the browser must never see pydantic_ai
+    shapes, or a library swap reaches the frontend."""
+    import inspect
+    src = inspect.getsource(A.stream)
+    for shape in ('"type": "step"', '"type": "done"', '"turn"'):
+        assert shape in src, f"stream should emit {shape}"
+    assert "model_dump" in src, "the turn should cross as plain JSON"
