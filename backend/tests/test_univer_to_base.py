@@ -60,6 +60,20 @@ def test_a_narrow_table_keeps_its_first_row_as_the_header():
     assert r == [["Acme", "x"]]        # <- the row that must not disappear
 
 
+def test_whole_numbers_do_not_gain_a_decimal_point():
+    """Excel stores integers as doubles, so a browser-parsed sheet sends `0`
+    as the JSON number 0.0. Naively stringified that becomes "0.0", and every
+    whole number in the file imports with a spurious decimal — reproduced in a
+    real upload whose Pos.No. column was stored as 0.0 / 4.0 / -24.0.
+
+    Genuine decimals must survive untouched."""
+    cd = {"0": {"0": {"v": "Qty"}, "1": {"v": "Price"}},
+          "1": {"0": {"v": 0.0}, "1": {"v": 4.5}},
+          "2": {"0": {"v": -24.0}, "1": {"v": 1234.0}}}
+    _h, r = univer_to_rows(snap(cd))
+    assert r == [["0", "4.5"], ["-24", "1234"]]
+
+
 def test_blank_rows_are_dropped_not_stored():
     """Univer snapshots carry padding rows; storing them would invent data."""
     h, r = univer_to_rows(snap(cells([

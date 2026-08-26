@@ -81,7 +81,17 @@ def _cell_value(cell_data: dict, row: int, col: int) -> str:
     val = cell.get("v")
     if val is None:
         val = cell.get("f")
-    return "" if val is None else str(val).strip()
+    if val is None:
+        return ""
+    # A whole number arrives as a JSON number, parses to a Python float, and
+    # `str()` then writes it back as "0.0". Excel stores integers as doubles, so
+    # a browser-parsed sheet imports every whole number with a spurious decimal
+    # — found in a real file where "Pos.No." was stored as 0.0 / 4.0 / -24.0.
+    # Values are stored EXACTLY as they arrived (ingest.py), which makes this
+    # the one place to get it right.
+    if isinstance(val, float) and val == int(val) and abs(val) < 2 ** 53:
+        return str(int(val))
+    return str(val).strip()
 
 
 def get_extent(cell_data: dict) -> tuple[int, int]:

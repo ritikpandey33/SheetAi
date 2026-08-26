@@ -1,0 +1,350 @@
+"""
+The agentic layer: plan -> approve -> execute over a base-file sheet.
+
+This is the multi-step counterpart to `api/ai.py`'s reactive turn. A reactive
+turn answers one question; this drives an open-ended goal ("clean this sheet")
+across several steps, pausing for approval before anything is written.
+
+WHAT IS RENTED AND WHAT IS OURS
+-------------------------------
+Pydantic AI supplies the loop, typed output, and the approval mechanism. It
+supplies none of the guarantees: `validate_sql` still decides what SQL may run,
+`count_write_sql` still measures by executing and rolling back, every write is
+still one delta under one `batch_id`, and the reply is still a Pydantic model
+the model cannot forge a completion into.
+
+That split is deliberate. The loop is swappable; the guarantees are the product.
+Nothing from `pydantic_ai` is allowed past this module — the API layer sees our
+types only, so replacing the driver never reaches the frontend.
+
+APPROVAL IS STATELESS
+---------------------
+A run that wants to write ends by returning `DeferredToolRequests` instead of a
+reply. The caller stores `message_history` (plain data), shows the user what is
+pending, and resumes with `DeferredToolResults`. There is no checkpointer and no
+second persistence system — verified against the real library before this was
+written, because it is the reason this library was chosen.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+from pydantic import BaseModel, Field
+from pydantic_ai import (
+    Agent,
+    ApprovalRequired,
+    DeferredToolRequests,
+    DeferredToolResults,
+    RunContext,
+    UsageLimits,
+)
+from pydantic_ai.messages import ModelMessagesTypeAdapter
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.ai.projection import (
+    UnsafeSQLError,
+    count_write_sql,
+    get_base_projection,
+    is_write_sql,
+    run_queries_base,
+    validate_sql,
+)
+from app.ai.sheet_tools import render_profiles
+from app.db.delta_log import append_deltas, get_deltas
+
+# An agent multiplies model calls against a reactive turn's two. This is the
+# ceiling per run — set before the first real use, not after the first bill.
+MAX_REQUESTS = int(os.environ.get("SHEET_AGENT_MAX_REQUESTS", "12"))
+
+AGENT_MODEL = os.environ.get("SHEET_AGENT_MODEL", "openai:gpt-5-mini")
+
+
+# ── What the caller gets back ────────────────────────────────────────────────
+
+class WriteRecord(BaseModel):
+    """One committed change. SERVER-AUTHORED — the model never fills this in."""
+    purpose: str
+    sql: str
+    rows_affected: int
+    batch_id: str
+
+
+class PendingWrite(BaseModel):
+    """A write the agent wants to make, with a MEASURED count, awaiting a human."""
+    approval_id: str
+    purpose: str
+    sql: str
+    rows_affected: int
+
+
+class AgentReply(BaseModel):
+    """The model's half of the answer. Deliberately small: everything the user
+    is asked to trust (counts, what ran, what was committed) is attached by the
+    server afterwards, never taken from here."""
+    explanation: str = Field(
+        description="Plain-English summary for the user. Never claim a change "
+                    "was made — the server states that."
+    )
+
+
+class AgentTurn(BaseModel):
+    """What the API layer returns. Contains no pydantic_ai types."""
+    explanation: str
+    committed: list[WriteRecord] = []
+    pending: list[PendingWrite] = []
+    executed_sql: list[dict] = []
+    data_changed: bool = False
+    # Opaque to the client; handed back verbatim on resume.
+    conversation: list[dict] = []
+    awaiting_approval: bool = False
+
+
+# ── Injected context ─────────────────────────────────────────────────────────
+
+@dataclass
+class SheetDeps:
+    """Everything a tool needs, injected rather than prompted.
+
+    `db` is here so a write can re-read the delta log: each write must build on
+    the one before it, exactly as the reactive path does.
+    """
+    sheet_id: uuid.UUID
+    base_file_url: str
+    headers: list[str]
+    sheet_name: str
+    db: AsyncSession
+
+    # Filled in by the tools; read by the API layer to build the honest envelope.
+    committed: list[WriteRecord] = field(default_factory=list)
+    executed_sql: list[dict] = field(default_factory=list)
+    # tool_call_id -> (sql, purpose, count). The tool body runs AGAIN on resume,
+    # so without this every approved write pays for its count twice — a real
+    # execute-and-rollback over the whole column each time.
+    counted: dict[str, tuple[str, str, int]] = field(default_factory=dict)
+
+
+agent = Agent(
+    AGENT_MODEL,
+    deps_type=SheetDeps,
+    output_type=AgentReply,
+    instructions=(
+        "You are SheetAI's agent. You work on ONE spreadsheet, through SQL.\n\n"
+        "HOW YOU WORK\n"
+        "1. Look at the column profiles below before anything else — they already "
+        "state how many values in each column are numeric, blank or dirty.\n"
+        "2. MEASURE before you propose. If you do not know how many rows a change "
+        "affects, run a SELECT and find out. Never estimate a count.\n"
+        "3. Then CALL write_sql for each change, one step at a time.\n\n"
+        "HOW APPROVAL WORKS — read this carefully\n"
+        "Calling write_sql does NOT commit anything. It PROPOSES the change and "
+        "pauses the run so the user can approve or skip it in the interface, "
+        "with the row count you measured shown next to it.\n"
+        "So: never ask permission in prose. Do not write \"say Go and I'll run "
+        "it\" or \"shall I proceed?\" — the user cannot approve a sentence, and "
+        "it wastes a turn. If you have decided a change should happen, CALL "
+        "write_sql and let the approval step do its job.\n\n"
+        "RULES THAT MATTER\n"
+        "- Reads go to the table `sheet` (typed). Writes go to `base_raw` "
+        "(everything is text there — use TRY_CAST to compare numbers).\n"
+        "- Column names are IDENTICAL in both tables. Use them double-quoted, "
+        "exactly as the profile prints them.\n"
+        "- CLEAN a value, never reformat one that is already clean. If a value "
+        "is already in the target form, leave it byte-identical. Converting "
+        "text to numbers must keep whole numbers whole: \"2\" must not become "
+        "\"2.0\".\n"
+        "- Never guess. If a value does not clearly match what you expect, write "
+        "the WHERE clause so it is skipped, and say how many you skipped.\n"
+        "- NEVER say a change has been made. The server reports what was written; "
+        "if you claim it, you will be claiming something you cannot verify."
+    ),
+)
+
+
+@agent.instructions
+async def sheet_schema(ctx: RunContext[SheetDeps]) -> str:
+    """The column profiles, as a dynamic instruction.
+
+    Deliberately NOT a tool: this is needed on every run, and most questions are
+    answered outright by it (D7/D8). Making the model spend a round trip to ask
+    for its own schema would be pure latency.
+    """
+    deltas = await get_deltas(ctx.deps.db, ctx.deps.sheet_id)
+    _con, columns, meta = await asyncio.to_thread(
+        get_base_projection,
+        ctx.deps.base_file_url, ctx.deps.headers, ctx.deps.sheet_name, deltas,
+    )
+    return "CURRENT SHEET\n" + render_profiles(columns, meta)
+
+
+@agent.tool
+async def read_sql(ctx: RunContext[SheetDeps], purpose: str, sql: str) -> str:
+    """Answer a question about the sheet with a single SELECT against `sheet`.
+
+    Use this to measure anything you are about to change. `purpose` is shown to
+    the user next to the SQL, so write it readably ("count unparseable Qty").
+    """
+    try:
+        validate_sql(sql)          # SELECT-only; the model does not get a vote
+    except UnsafeSQLError as e:
+        return f"REJECTED: {e}"
+
+    deltas = await get_deltas(ctx.deps.db, ctx.deps.sheet_id)
+    out, records = await asyncio.to_thread(
+        run_queries_base,
+        ctx.deps.base_file_url, ctx.deps.headers, ctx.deps.sheet_name,
+        deltas, [{"purpose": purpose, "sql": sql}],
+    )
+    ctx.deps.executed_sql.extend(records)
+    return out
+
+
+@agent.tool
+async def write_sql(ctx: RunContext[SheetDeps], purpose: str, sql: str) -> str:
+    """Change the sheet's data. ONE statement: UPDATE, DELETE, INSERT or ALTER
+    TABLE, against `base_raw`.
+
+    Requires the user's approval, and they are shown the affected-row count
+    before deciding — so the count is measured BEFORE the gate, not after.
+    """
+    call_id = ctx.tool_call_id or ""
+
+    # Count once per tool call. On resume the body runs again; re-measuring
+    # would mean a second full execute-and-rollback over the column.
+    cached = ctx.deps.counted.get(call_id)
+    if cached is not None:
+        _sql, _purpose, count = cached
+    else:
+        try:
+            statement = validate_sql(sql, allow_write=True)
+        except UnsafeSQLError as e:
+            return f"REJECTED: {e}"
+        if not is_write_sql(statement):
+            return "REJECTED: that is not a write. Use read_sql for questions."
+
+        deltas = await get_deltas(ctx.deps.db, ctx.deps.sheet_id)
+        try:
+            # Runs the REAL statement in a transaction and rolls it back, so the
+            # number quoted to the user is produced by the statement that will
+            # later commit — not by a second query that resembles it.
+            count = await asyncio.to_thread(
+                count_write_sql,
+                ctx.deps.base_file_url, ctx.deps.headers, ctx.deps.sheet_name,
+                deltas, statement,
+            )
+        except Exception as e:                      # a bad statement must not kill the run
+            return f"FAILED: {e}"
+        ctx.deps.counted[call_id] = (statement, purpose, count)
+
+    if not ctx.tool_call_approved:
+        raise ApprovalRequired()
+
+    statement, purpose, count = ctx.deps.counted[call_id]
+    batch_id = await append_deltas(ctx.deps.db, ctx.deps.sheet_id, [{
+        "op": "sql",
+        "payload": {"sql": statement},
+        "summary": f"{purpose} — {count:,} row(s) affected",
+    }])
+    await ctx.deps.db.commit()
+
+    ctx.deps.committed.append(WriteRecord(
+        purpose=purpose, sql=statement, rows_affected=count, batch_id=str(batch_id),
+    ))
+    ctx.deps.executed_sql.append({"purpose": purpose, "sql": statement, "row_count": count})
+    return f"Committed: {purpose} — {count:,} row(s) affected."
+
+
+# ── Running it ───────────────────────────────────────────────────────────────
+
+def _pending(requests: DeferredToolRequests, deps: SheetDeps) -> list[PendingWrite]:
+    """Approval requests + the counts the tool already measured for them."""
+    out: list[PendingWrite] = []
+    for call in requests.approvals:
+        sql, purpose, count = deps.counted.get(
+            call.tool_call_id, ("", call.tool_name, 0)
+        )
+        out.append(PendingWrite(
+            approval_id=call.tool_call_id, purpose=purpose, sql=sql, rows_affected=count,
+        ))
+    return out
+
+
+def _turn(result: Any, deps: SheetDeps) -> AgentTurn:
+    """Translate a pydantic_ai result into OUR type. The boundary: nothing from
+    the library travels past here."""
+    output = result.output
+    waiting = isinstance(output, DeferredToolRequests)
+    return AgentTurn(
+        explanation=("" if waiting else output.explanation),
+        committed=list(deps.committed),
+        pending=_pending(output, deps) if waiting else [],
+        executed_sql=list(deps.executed_sql),
+        data_changed=bool(deps.committed),
+        # Messages are a tagged union, not plain models — they round-trip only
+        # through the library's own adapter. This is the ONE pydantic_ai detail
+        # that leaks into our type, and it leaks as plain JSON, not as a class.
+        conversation=ModelMessagesTypeAdapter.dump_python(
+            result.all_messages(), mode="json"
+        ),
+        awaiting_approval=waiting,
+    )
+
+
+async def start(
+    goal: str,
+    *,
+    sheet_id: uuid.UUID,
+    base_file_url: str,
+    headers: list[str],
+    sheet_name: str,
+    db: AsyncSession,
+) -> AgentTurn:
+    """Begin a goal. Returns either a reply or a set of writes awaiting approval."""
+    deps = SheetDeps(
+        sheet_id=sheet_id, base_file_url=base_file_url, headers=headers,
+        sheet_name=sheet_name, db=db,
+    )
+    result = await agent.run(
+        goal,
+        deps=deps,
+        output_type=[AgentReply, DeferredToolRequests],
+        usage_limits=UsageLimits(request_limit=MAX_REQUESTS),
+    )
+    return _turn(result, deps)
+
+
+async def resume(
+    approvals: dict[str, bool],
+    conversation: list[dict],
+    *,
+    sheet_id: uuid.UUID,
+    base_file_url: str,
+    headers: list[str],
+    sheet_name: str,
+    db: AsyncSession,
+    counted: Optional[dict[str, tuple[str, str, int]]] = None,
+) -> AgentTurn:
+    """Continue after the user decided. `approvals` maps approval_id -> keep/skip.
+
+    The conversation is handed back verbatim; nothing was held server-side
+    between the two calls.
+    """
+    deps = SheetDeps(
+        sheet_id=sheet_id, base_file_url=base_file_url, headers=headers,
+        sheet_name=sheet_name, db=db, counted=dict(counted or {}),
+    )
+    results = DeferredToolResults()
+    for call_id, approved in approvals.items():
+        results.approvals[call_id] = bool(approved)
+
+    result = await agent.run(
+        message_history=ModelMessagesTypeAdapter.validate_python(conversation),
+        deferred_tool_results=results,
+        deps=deps,
+        output_type=[AgentReply, DeferredToolRequests],
+        usage_limits=UsageLimits(request_limit=MAX_REQUESTS),
+    )
+    return _turn(result, deps)

@@ -10,3 +10,8 @@ python-dotenv
 pyjwt
 email-validator
 duckdb
+
+# Agentic layer. PINNED EXACTLY: core is v2 and stable, but the harness is
+# explicitly 0.x and its docs say APIs may move between minor releases.
+pydantic-ai==2.35.0
+pydantic-ai-harness==0.25.0

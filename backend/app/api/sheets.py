@@ -12,6 +12,7 @@ from app.db.delta_log import get_deltas, append_deltas, revert_last_batch
 from app.files.base_reader import read_window
 from app.ai.projection import get_base_projection
 from app.ai.sheet_writes import compute_write, WriteError
+from app.ai import agent as sheet_agent
 from app.api.auth import get_current_user
 
 logger = logging.getLogger(__name__)
@@ -152,3 +153,78 @@ async def sheet_undo(
     return {"undone": True, "summary": reverted.get("summary")}
 
 
+# ── Agentic layer (Slice 5): plan -> approve -> execute ──────────────────────
+#
+# Separate from POST /api/ai/chat on purpose. A reactive turn answers ONE
+# question and must stay fast; this drives an open-ended goal across several
+# steps and is allowed to be slow. Mixing them would make every question pay an
+# agent's latency.
+#
+# Two endpoints because approval is STATELESS: the run pauses, we hand the
+# caller everything needed to resume (`conversation`), and they hand it back.
+# Nothing about the paused run is held server-side between the calls.
+
+class AgentStartRequest(BaseModel):
+    goal: str
+
+
+class AgentResumeRequest(BaseModel):
+    # approval_id -> keep (True) or skip (False). A step the user deleted from
+    # the plan is simply False; the agent is told and carries on with the rest.
+    approvals: dict[str, bool]
+    conversation: list[dict]
+    # Counts measured before the pause, echoed back so an approved write does
+    # not re-run its execute-and-rollback. Advisory: if absent, it is recomputed.
+    counted: dict[str, list] = {}
+
+
+@router.post("/{sheet_id}/agent")
+async def sheet_agent_start(
+    sheet_id: UUID,
+    body: AgentStartRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Begin an open-ended goal. Returns either an answer, or the writes the
+    agent wants to make WITH measured row counts, awaiting approval."""
+    sheet = await _base_sheet_or_404(sheet_id, current_user, db)
+    headers = [c.get("name") for c in (sheet.base_col_schema or [])]
+    try:
+        return await sheet_agent.start(
+            body.goal,
+            sheet_id=sheet.id,
+            base_file_url=sheet.base_file_url,
+            headers=headers,
+            sheet_name=sheet.name or "Sheet",
+            db=db,
+        )
+    except Exception as e:
+        logger.exception("agent run failed")
+        raise HTTPException(status_code=502, detail=f"Agent run failed: {e}")
+
+
+@router.post("/{sheet_id}/agent/resume")
+async def sheet_agent_resume(
+    sheet_id: UUID,
+    body: AgentResumeRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Continue a paused run once the user has approved or skipped each write."""
+    sheet = await _base_sheet_or_404(sheet_id, current_user, db)
+    headers = [c.get("name") for c in (sheet.base_col_schema or [])]
+    counted = {k: tuple(v) for k, v in (body.counted or {}).items() if len(v) == 3}
+    try:
+        return await sheet_agent.resume(
+            body.approvals,
+            body.conversation,
+            sheet_id=sheet.id,
+            base_file_url=sheet.base_file_url,
+            headers=headers,
+            sheet_name=sheet.name or "Sheet",
+            db=db,
+            counted=counted,
+        )
+    except Exception as e:
+        logger.exception("agent resume failed")
+        raise HTTPException(status_code=502, detail=f"Agent resume failed: {e}")

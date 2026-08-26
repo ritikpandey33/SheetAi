@@ -1,0 +1,150 @@
+"""The agentic layer's contract — the parts that hold without a model call.
+
+The live loop is verified by running it (it needs OpenAI and a real sheet).
+What is pinned here is everything that must be true regardless of what the
+model says: the boundary that keeps the driver swappable, the validation the
+tools do before anything executes, and the rule that a completion claim is
+server-authored.
+"""
+import asyncio
+import inspect
+import uuid
+from dataclasses import dataclass, field
+
+import pytest
+
+from app.ai import agent as A
+
+
+# ── The boundary ────────────────────────────────────────────────────────────
+# Nothing from pydantic_ai may travel past this module. That is the line that
+# stops a library swap from reaching the API or the frontend — the lesson from
+# the chat-UI library that had to be torn out.
+
+def test_the_reply_type_leaks_no_library_types():
+    for name, f in A.AgentTurn.model_fields.items():
+        ann = str(f.annotation)
+        assert "pydantic_ai" not in ann, f"AgentTurn.{name} exposes {ann}"
+
+
+def test_the_conversation_is_plain_json():
+    """It is handed to the client and posted back verbatim, so it has to be
+    data, not objects."""
+    ann = str(A.AgentTurn.model_fields["conversation"].annotation)
+    assert "dict" in ann and "pydantic_ai" not in ann
+
+
+# ── The honest envelope ─────────────────────────────────────────────────────
+
+def test_the_model_cannot_state_a_row_count():
+    """`AgentReply` is what the MODEL fills in. If it could carry a count, the
+    product would be quoting a number nobody measured — the phantom-completion
+    scar, one layer up."""
+    assert set(A.AgentReply.model_fields) == {"explanation"}
+
+
+def test_counts_and_commits_are_server_authored():
+    """They live on types the model never fills in."""
+    assert "rows_affected" in A.WriteRecord.model_fields
+    assert "batch_id" in A.WriteRecord.model_fields
+    assert "rows_affected" in A.PendingWrite.model_fields
+
+
+# ── Tools ───────────────────────────────────────────────────────────────────
+
+def test_exactly_two_sql_tools_are_registered():
+    """Tool schemas cost prompt tokens on EVERY call in the loop, and selection
+    accuracy falls as the list grows — the lesson that killed the 25-action
+    write vocabulary. Adding a tool should be a deliberate act."""
+    names = set(A.agent._function_toolset.tools)
+    assert names == {"read_sql", "write_sql"}
+
+
+def test_the_schema_is_an_instruction_not_a_tool():
+    """Profiles are needed on every run and answer most questions outright, so
+    making the model spend a round trip asking for its own schema would be pure
+    latency (D7/D8)."""
+    assert "sheet_schema" not in A.agent._function_toolset.tools
+    assert inspect.iscoroutinefunction(A.sheet_schema)
+
+
+@dataclass
+class _Ctx:
+    """Enough RunContext for the validation paths, which run before any I/O."""
+    deps: object
+    tool_call_id: str = "call_1"
+    tool_call_approved: bool = False
+
+
+@dataclass
+class _Deps:
+    sheet_id: uuid.UUID = uuid.uuid4()
+    base_file_url: str = "local://x.parquet"
+    headers: list = field(default_factory=list)
+    sheet_name: str = "S"
+    db: object = None
+    committed: list = field(default_factory=list)
+    executed_sql: list = field(default_factory=list)
+    counted: dict = field(default_factory=dict)
+
+
+def test_read_sql_refuses_a_write():
+    """The read tool must not become a back door to the write path."""
+    out = asyncio.run(A.read_sql(
+        _Ctx(deps=_Deps()), "sneak", 'UPDATE base_raw SET "a" = 1'
+    ))
+    assert out.startswith("REJECTED")
+
+
+def test_write_sql_refuses_a_select():
+    """A SELECT through the write tool would demand approval for a question."""
+    out = asyncio.run(A.write_sql(_Ctx(deps=_Deps()), "ask", "SELECT * FROM sheet"))
+    assert out.startswith("REJECTED")
+
+
+def test_write_sql_refuses_the_wrong_table():
+    """`sheet` is a typed VIEW. A write aimed at it would target a different
+    type world from the one replay runs in — the bug that made transforms
+    crash on DOUBLE columns."""
+    out = asyncio.run(A.write_sql(
+        _Ctx(deps=_Deps()), "wrong table", 'UPDATE sheet SET "a" = 1'
+    ))
+    assert out.startswith("REJECTED") and "base_raw" in out
+
+
+def test_an_approved_write_does_not_re_measure():
+    """The tool body runs AGAIN on resume. Without the per-call cache, every
+    approved write pays for a second execute-and-rollback over the column —
+    verified against the real library, which called the body twice."""
+    deps = _Deps(counted={"call_1": ('UPDATE base_raw SET "a" = 1', "fix a", 42)})
+    ctx = _Ctx(deps=deps, tool_call_id="call_1", tool_call_approved=False)
+
+    # Not approved yet: it must pause, and must NOT have re-counted.
+    with pytest.raises(A.ApprovalRequired):
+        asyncio.run(A.write_sql(ctx, "fix a", 'UPDATE base_raw SET "a" = 1'))
+    assert deps.counted["call_1"][2] == 42
+
+
+# ── Translation ─────────────────────────────────────────────────────────────
+
+def test_a_pending_write_carries_the_measured_count():
+    """What the user approves must show the number the TOOL measured, not one
+    the model reported."""
+    deps = _Deps(counted={"c1": ("UPDATE base_raw SET x = 1", "normalise x", 212)})
+
+    class _Call:
+        tool_call_id = "c1"
+        tool_name = "write_sql"
+
+    class _Req:
+        approvals = [_Call()]
+
+    pending = A._pending(_Req(), deps)
+    assert len(pending) == 1
+    assert pending[0].rows_affected == 212
+    assert pending[0].purpose == "normalise x"
+
+
+def test_a_run_cap_is_set():
+    """An agent multiplies model calls against a reactive turn's two."""
+    assert A.MAX_REQUESTS > 0
