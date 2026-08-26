@@ -62,6 +62,25 @@ MAX_REQUESTS = int(os.environ.get("SHEET_AGENT_MAX_REQUESTS", "12"))
 
 AGENT_MODEL = os.environ.get("SHEET_AGENT_MODEL", "openai:gpt-5-mini")
 
+# Reasoning effort, for gpt-5-family models. Left unset, OpenAI picks its own
+# default and the run pays for it: Artificial Analysis measures gpt-5-mini at
+# HIGH effort with an **86 second** time-to-first-token. An agent makes several
+# calls per goal, so that is minutes of silence.
+#
+# NOT "minimal" though, which is what the reactive planner pins. That path fills
+# in a constrained JSON envelope, where thinking buys nothing. This one decides
+# what to do to someone's data — some deliberation is the point. "low" is the
+# compromise; raise it if plans come out shallow, and measure what it costs.
+AGENT_REASONING = os.environ.get("SHEET_AGENT_REASONING", "low")
+
+
+def _settings() -> Optional[dict]:
+    """Per-run model settings. Only applied to models that understand them."""
+    if AGENT_MODEL.startswith("openai:") and "gpt-5" in AGENT_MODEL:
+        from pydantic_ai.models.openai import OpenAIChatModelSettings
+        return OpenAIChatModelSettings(openai_reasoning_effort=AGENT_REASONING)
+    return None
+
 
 # ── What the caller gets back ────────────────────────────────────────────────
 
@@ -356,6 +375,7 @@ async def start(
         deps=deps,
         output_type=[AgentReply, DeferredToolRequests],
         usage_limits=UsageLimits(request_limit=MAX_REQUESTS),
+        model_settings=_settings(),
     )
     return _turn(result, deps)
 
@@ -390,5 +410,6 @@ async def resume(
         deps=deps,
         output_type=[AgentReply, DeferredToolRequests],
         usage_limits=UsageLimits(request_limit=MAX_REQUESTS),
+        model_settings=_settings(),
     )
     return _turn(result, deps)
