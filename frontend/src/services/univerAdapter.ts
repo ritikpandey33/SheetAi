@@ -74,7 +74,7 @@ function parseCellRef(ref: string): { row: number; col: number } {
 }
 
 // Helper: parse range like "A1:C3"
-function parseRange(range: string) {
+export function parseRange(range: string) {
   const [start, end] = range.split(':');
   const s = parseCellRef(start);
   const e = end ? parseCellRef(end) : s;
@@ -302,7 +302,7 @@ export function consumeLastActionDetail(): string | null {
  *  [{start:2,count:3},{start:9,count:2}]. Bulk operations act per RUN so a
  *  112-row delete is a handful of engine commands (and native-undo steps),
  *  not 112 — per-cell/per-row loops froze the tab and shredded Ctrl+Z. */
-function groupContiguous(rows: number[]): { start: number; count: number }[] {
+export function groupContiguous(rows: number[]): { start: number; count: number }[] {
   const runs: { start: number; count: number }[] = [];
   for (const r of rows) {
     const last = runs[runs.length - 1];
@@ -615,7 +615,7 @@ function findColumnIndex(
 /**
  * Check if a cell value matches a condition.
  */
-function matchesCondition(cellValue: any, operator: string, targetValue: any): boolean {
+export function matchesCondition(cellValue: any, operator: string, targetValue: any): boolean {
   const strCell = cellValue !== undefined && cellValue !== null ? String(cellValue).trim() : '';
   const strTarget = String(targetValue).trim();
 

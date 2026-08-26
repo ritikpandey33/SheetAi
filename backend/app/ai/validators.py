@@ -59,6 +59,17 @@ ALLOWED_ACTIONS = {
 # Tool actions ai.py resolves server-side; they must never reach the client.
 SERVER_SIDE_TOOLS = {"get_product_help", "run_sql"}
 
+# Presentation. Not in the data, so not expressible as SQL — these are kept as
+# RULES on the sheet and re-applied by the renderer every time it paints a band.
+# Storing them per-cell would mean a record for every cell of a 100k-row sheet,
+# and the format would vanish on the next repaint.
+FORMAT_ACTIONS = {
+    "highlight_rows_where",
+    "format_cells",
+    "freeze_row",
+    "merge_cells",
+}
+
 # Actions with no implementation. Reported as "not supported" instead of
 # silently swallowed if the model emits one. (sort/dedupe/format/freeze/merge
 # were re-enabled 2026-07-11 with real facade implementations.)

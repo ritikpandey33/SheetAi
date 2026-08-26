@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import Column, String, DateTime, ForeignKey, Integer, JSON
+from sqlalchemy import Column, String, DateTime, ForeignKey, Integer, JSON, text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from .session import Base
@@ -70,6 +70,14 @@ class Sheet(Base):
     # Ordered user columns: [{name, source_index}] — excludes __rowid. Lets the
     # client declare headers/rowCount without opening the base file.
     base_col_schema = Column(JSONB, nullable=True)
+
+    # Presentation, as RULES rather than per-cell styling: [{action, params}].
+    # Formatting is not in the data, and the grid repaints a ~50-row band as you
+    # scroll — so a rule is re-evaluated against whatever is on screen, while a
+    # per-cell format would have to be stored for all 100k rows and would vanish
+    # on the next repaint. Same principle as a delta storing the statement
+    # instead of the values it produces.
+    format_rules = Column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
 
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

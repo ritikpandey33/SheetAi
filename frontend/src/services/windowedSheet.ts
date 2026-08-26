@@ -18,7 +18,7 @@
  * renumbers — so a row keeps its identity across sorts, filters and re-reads.
  */
 import type { Univer } from '@univerjs/core';
-import { getFacade } from './univerAdapter';
+import { getFacade, parseRange, groupContiguous, matchesCondition } from './univerAdapter';
 import api from './api';
 
 export type SheetRow = (string | number | null)[];
@@ -49,6 +49,12 @@ export interface RejectedEdit {
   row: number;      // Univer row index
   col: number;
   reason: string;
+}
+
+/** A presentation rule stored on the sheet and re-applied on every paint. */
+export interface FormatRule {
+  action: string;
+  params: Record<string, any>;
 }
 
 export interface EditCapture {
@@ -160,6 +166,8 @@ export class WindowedSheetController {
   private editDisposer: (() => void) | null = null;
   /** Set by attachEditCapture — forces the edit debounce open. */
   private forceFlush: (() => Promise<void>) | null = null;
+  /** Presentation rules, re-applied to every band this paints. */
+  private formatRules: FormatRule[] = [];
   private fillTimer: ReturnType<typeof setTimeout> | null = null;
   private clearQueue: Array<[number, number]> = [];
   private busy = false;
@@ -232,6 +240,9 @@ export class WindowedSheetController {
     );
     // Keep identity in step with the paint: these rows are now addressable.
     rowids?.forEach((id, i) => this.rowidAt.set(startRow + i, id));
+    // Formatting is derived, not stored per cell — so it is re-applied every
+    // time a band is painted. Without this a highlight vanishes on scroll.
+    this.applyFormats(startRow, values.length);
   }
 
   private clearRows(a: number, b: number) {
@@ -546,6 +557,95 @@ export class WindowedSheetController {
       if (timer) clearTimeout(timer);
       try { disposable.dispose?.(); } catch { /* already disposed */ }
     };
+  }
+
+  /**
+   * Replace the sheet's formatting rules and repaint what is on screen.
+   *
+   * Rules, not cells. The grid only ever holds a ~50 row band, so a stored
+   * per-cell format would be wrong for every row not currently painted, and
+   * would disappear the moment the band moved. A rule is re-evaluated against
+   * whatever rows are on screen — which is also why a highlight can cover a
+   * 100k-row sheet for a few bytes of storage.
+   */
+  setFormatRules(rules: FormatRule[]) {
+    this.formatRules = Array.isArray(rules) ? rules : [];
+    this.applyStaticFormats();
+    // Repaint the visible band so the change is immediate rather than
+    // appearing only once the user scrolls.
+    const { start, end } = this.loaded;
+    if (end > start) this.applyFormats(start, end - start);
+  }
+
+  /** Sheet-level rules (frozen panes, merges) — applied once, not per band. */
+  private applyStaticFormats() {
+    const sheet = this.sheet();
+    if (!sheet) return;
+    for (const rule of this.formatRules) {
+      try {
+        if (rule.action === 'freeze_row') {
+          const n = Number(rule.params?.count ?? 1);
+          // +1: row 0 is the header, so "freeze 1 row" means header + 1.
+          (sheet as any).setFrozenRows?.(n > 0 ? n : 0);
+        } else if (rule.action === 'merge_cells') {
+          const r = parseRange(String(rule.params?.range ?? ''));
+          (sheet.getRange(r.startRow, r.startCol,
+            r.endRow - r.startRow + 1, r.endCol - r.startCol + 1) as any)?.merge?.();
+        }
+      } catch { /* a rule that cannot apply must not break the paint */ }
+    }
+  }
+
+  /**
+   * Apply the row-dependent rules to a freshly painted band.
+   *
+   * Called from writeRows: every repaint re-derives the formatting, which is
+   * what makes it survive scrolling. Highlights are evaluated against the
+   * values just painted — no extra query.
+   */
+  private applyFormats(startRow: number, count: number) {
+    if (!this.formatRules.length || count <= 0) return;
+    const sheet = this.sheet();
+    if (!sheet) return;
+    const endRow = startRow + count - 1;
+
+    for (const rule of this.formatRules) {
+      try {
+        if (rule.action === 'highlight_rows_where') {
+          const { column, operator, value, color } = rule.params ?? {};
+          const col = this.columns.findIndex(
+            (c) => c.toLowerCase() === String(column).toLowerCase()
+          );
+          if (col === -1) continue;
+          const hits: number[] = [];
+          for (let r = startRow; r <= endRow; r++) {
+            const v = sheet.getRange(r, col)?.getValue();
+            if (matchesCondition(v, String(operator), value)) hits.push(r);
+          }
+          // One rectangle per contiguous run, not one per cell: a 500-row
+          // highlight is a handful of commands instead of thousands.
+          for (const run of groupContiguous(hits)) {
+            (sheet.getRange(run.start, 0, run.count, this.colCount) as any)
+              ?.setBackgroundColor?.(color || '#FFEB3B');
+          }
+        } else if (rule.action === 'format_cells') {
+          const r = parseRange(String(rule.params?.range ?? ''));
+          // Only the part of the rule that overlaps what was just painted.
+          const from = Math.max(r.startRow, startRow);
+          const to = Math.min(r.endRow, endRow);
+          if (to < from) continue;
+          const rng: any = sheet.getRange(
+            from, r.startCol, to - from + 1, r.endCol - r.startCol + 1
+          );
+          const p = rule.params ?? {};
+          if (p.bold !== undefined) rng?.setFontWeight?.(p.bold ? 'bold' : 'normal');
+          if (p.italic !== undefined) rng?.setFontStyle?.(p.italic ? 'italic' : 'normal');
+          if (p.background_color) rng?.setBackgroundColor?.(p.background_color);
+          if (p.font_color) rng?.setFontColor?.(p.font_color);
+          if (p.font_size) rng?.setFontSize?.(Number(p.font_size));
+        }
+      } catch { /* one bad rule must not stop the rest, or the paint */ }
+    }
   }
 
   /** True if edits are queued or in flight — used to warn before navigating away. */

@@ -172,3 +172,24 @@ def test_stream_events_carry_no_library_types():
     for shape in ('"type": "step"', '"type": "done"', '"turn"'):
         assert shape in src, f"stream should emit {shape}"
     assert "model_dump" in src, "the turn should cross as plain JSON"
+
+
+# ── Formatting (P5) ─────────────────────────────────────────────────────────
+
+def test_formatting_is_separate_from_data_writes():
+    """Colour and frozen panes are not IN the data, so they cannot be SQL —
+    and they are not data writes either. Mixing the two sets would either send
+    formatting through the delta log or drop it on the floor, which is what
+    used to happen."""
+    from app.ai.validators import FORMAT_ACTIONS, ALLOWED_ACTIONS, SERVER_SIDE_TOOLS
+    assert FORMAT_ACTIONS.isdisjoint(SERVER_SIDE_TOOLS)
+    for name in FORMAT_ACTIONS:
+        assert name in ALLOWED_ACTIONS, f"{name} must still be emittable by the model"
+
+
+def test_a_sheet_stores_format_rules_not_cells():
+    """Per-cell storage would mean a record for every cell of a 100k-row sheet,
+    and the format would vanish the next time the band repainted. Rules are
+    re-evaluated against whatever rows are on screen."""
+    from app.db.models import Sheet
+    assert "format_rules" in Sheet.__mapper__.attrs.keys()

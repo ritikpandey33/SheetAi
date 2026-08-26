@@ -109,6 +109,8 @@ interface ChatPanelProps {
   // Called after a base-file sheet's data changed (AI write) or was undone, so
   // the windowed renderer refetches. No payload — it re-reads from the server.
   onDataChanged?: () => void;
+  /** New formatting rules from a turn — applied without refetching the sheet. */
+  onFormatRules?: (rules: any[]) => void;
 }
 
 const ACCEPTED_TYPES = '.pdf,.png,.jpg,.jpeg,.webp';
@@ -132,6 +134,7 @@ export const ChatPanel = ({
   onBeforeSend,
   onActionsReceived,
   onDataChanged,
+  onFormatRules,
 }: ChatPanelProps) => {
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [input, setInput] = useState('');
@@ -568,6 +571,7 @@ export const ChatPanel = ({
         executed_sql,
         data_changed,
         write_summary,
+        format_rules,
       } = response.data;
 
       // Persist / migrate session identity
@@ -627,6 +631,7 @@ export const ChatPanel = ({
 
       // Base-file sheet data changed via delta — refresh the windowed view.
       if (data_changed) onDataChanged?.();
+      if (format_rules) onFormatRules?.(format_rules);
 
       setMessages((prev) => [...prev, {
         id: message_id || crypto.randomUUID(),

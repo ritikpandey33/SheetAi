@@ -59,6 +59,10 @@ export const SheetPage = () => {
   const univerInstanceRef = useRef<Univer | null>(null);
   const sheetIdRef = useRef<string | null>(null);
   // Set only for storage_mode="base_file" sheets; drives the windowed renderer.
+  // The sheet's formatting rules. Held here so the controller can be given them
+  // whenever Univer remounts — formatting is derived on every paint, not stored
+  // per cell, so it has to be re-supplied rather than re-fetched.
+  const formatRulesRef = useRef<any[]>([]);
   const baseMetaRef = useRef<{
     totalRows: number;
     colCount: number;
@@ -118,6 +122,7 @@ export const SheetPage = () => {
           // for the controller's position→__rowid map.
           loaded: { start: 1, end: 1 + first.rows.length, rowids: first.rowids ?? [] },
         };
+        formatRulesRef.current = response.data.format_rules ?? [];
         setSheetData(
           buildBaseSnapshot(response.data.name || 'Sheet', columns, totalRows, first)
         );
@@ -145,6 +150,12 @@ export const SheetPage = () => {
   // would tear down the whole grid for a simple edit.
   const handleBaseDataChanged = useCallback(() => {
     windowedRef.current?.refresh();
+  }, []);
+
+  /** New formatting rules from the AI — store and apply without a refetch. */
+  const handleFormatRules = useCallback((rules: any[]) => {
+    formatRulesRef.current = rules ?? [];
+    windowedRef.current?.setFormatRules(formatRulesRef.current);
   }, []);
 
   // Persist MANUAL cell edits on a base-file sheet as deltas. Each batch is one
@@ -213,6 +224,7 @@ export const SheetPage = () => {
     );
     controller.attach();
     controller.attachEditCapture(flushBaseEdits);
+    controller.setFormatRules(formatRulesRef.current);
     windowedRef.current = controller;
     console.log('[SheetPage] Windowed renderer attached (edits → deltas)');
   }, [sheetId, flushBaseEdits]);
@@ -318,6 +330,7 @@ export const SheetPage = () => {
             onBeforeSend={flushPendingSaves}
             onActionsReceived={handleActionsReceived}
             onDataChanged={handleBaseDataChanged}
+            onFormatRules={handleFormatRules}
           />
         )}
       </div>

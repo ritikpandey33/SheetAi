@@ -42,6 +42,8 @@ async def get_sheet(
         # The client mounts the windowed renderer from these and pulls rows
         # from GET /{id}/rows. There is no other storage mode.
         "base_row_count": sheet.base_row_count,
+        # Presentation rules, re-applied by the renderer on every painted band.
+        "format_rules": sheet.format_rules or [],
         "base_columns": [c.get("name") for c in (sheet.base_col_schema or [])],
     }
 

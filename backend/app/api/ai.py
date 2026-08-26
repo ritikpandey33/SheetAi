@@ -22,7 +22,7 @@ from app.db.models import User, Sheet, ChatSession, ChatMessage
 from app.api.auth import get_current_user
 from app.ai.prompt_builder import build_prompt
 from app.ai.planner import call_gpt
-from app.ai.validators import validate_actions, SERVER_SIDE_TOOLS
+from app.ai.validators import validate_actions, SERVER_SIDE_TOOLS, FORMAT_ACTIONS
 from app.ai.product_help import get_product_help
 from app.ai.sheet_tools import render_profiles
 from app.ai.projection import (
@@ -194,6 +194,9 @@ class ChatResponse(BaseModel):
     # `explanation` on purpose: the model must never be able to produce this
     # sentence itself, and it must never enter conversation history as prose.
     write_summary: Optional[str] = None
+    # The sheet's CURRENT formatting rules, whenever this turn changed them.
+    # Rules, not cells: the renderer re-applies them to each band it paints.
+    format_rules: Optional[list[dict]] = None
 
 
 # ── Main endpoint ─────────────────────────────────────────────────────────────
@@ -564,7 +567,25 @@ async def ai_chat(
                 "name": a["name"], "params": a.get("params", {}),
                 "result": {"success": False, "error": str(e)},
             })
-    for a in others:
+    # ── Formatting: kept as RULES on the sheet, applied by the renderer ──
+    # Not data, so not SQL — and not per-cell either: the grid repaints a ~50
+    # row band as you scroll, so a stored rule is re-evaluated against whatever
+    # is on screen while a per-cell format would vanish on the next repaint.
+    formats = [a for a in others if a["name"] in FORMAT_ACTIONS]
+    unsupported = [a for a in others if a["name"] not in FORMAT_ACTIONS]
+
+    if formats:
+        rules = list(sheet.format_rules or [])
+        for a in formats:
+            rules.append({"action": a["name"], "params": a.get("params", {})})
+            write_outcomes.append({
+                "name": a["name"], "params": a.get("params", {}),
+                "result": {"success": True, "detail": "formatting applied"},
+            })
+        sheet.format_rules = rules
+        await db.commit()
+
+    for a in unsupported:
         write_outcomes.append({
             "name": a["name"], "params": a.get("params", {}),
             "result": {"success": False,
@@ -573,9 +594,11 @@ async def ai_chat(
     note_parts = []
     if applied:
         note_parts.append("Done: " + "; ".join(applied) + ". You can undo this.")
-    if others:
+    if formats:
+        note_parts.append(f"Applied {len(formats)} formatting change(s).")
+    if unsupported:
         note_parts.append(
-            "(Formatting and structural edits aren't available on large sheets yet.)"
+            "(Structural edits aren't available on large sheets yet.)"
         )
     # The outcome is returned and rendered SEPARATELY — it is deliberately not
     # concatenated into `explanation`. Putting it in the message body made it
@@ -584,8 +607,10 @@ async def ai_chat(
     # where it emitted no action at all — a confident claim with no write
     # behind it. The success line must only ever be server-authored.
     write_summary = " ".join(note_parts) or None
-    # Nothing goes to the facade for base sheets.
+    # Data actions never reach the facade; formatting is returned as RULES the
+    # client applies to the painted band (and re-applies on every repaint).
     validated["actions"] = []
+    format_rules = list(sheet.format_rules or [])
 
     validated["explanation"] = _strip_phantom_completion(
         validated["explanation"], data_changed
@@ -635,4 +660,5 @@ async def ai_chat(
         plan=validated.get("plan", []),
         data_changed=data_changed,
         write_summary=write_summary,
+        format_rules=format_rules if formats else None,
     )
