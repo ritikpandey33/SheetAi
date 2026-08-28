@@ -222,3 +222,25 @@ def test_the_instructions_forbid_repairing_a_value_it_cannot_read():
     i = i if isinstance(i, str) else str(i)
     assert '"1 1"' in i, "the observed failure case must be named explicitly"
     assert "is a guess" in i.lower() or "IS A GUESS" in i
+
+
+def test_format_application_is_muted_and_uses_the_painted_rows():
+    """Two bugs found by reading the code back, both from the same scar.
+
+    1. Controller writes MUST be muted. Styling emits its own mutation, and an
+       unmuted one is captured by attachEditCapture as a user edit — the
+       controller would try to persist a highlight as cell DATA. This is the
+       same rule that stops the eviction pass wiping the dataset on scroll.
+    2. The rules are evaluated against the rows just painted, not read back
+       with getValue(): a 400-row background fill would otherwise make 400
+       round-trips into Univer to learn values we had just written.
+    """
+    import pathlib, re
+    src = (pathlib.Path(__file__).resolve().parents[2]
+           / "frontend" / "src" / "services" / "windowedSheet.ts").read_text(encoding="utf-8")
+
+    body = src[src.index("private applyFormats("):]
+    body = body[:body.index("\n  }")]
+    assert "this.mute(" in body, "applyFormats must run muted"
+    assert "getValue()" not in body, "must use the painted rows, not read back"
+    assert re.search(r"private applyFormats\(startRow: number, rows: SheetRow\[\]\)", src)

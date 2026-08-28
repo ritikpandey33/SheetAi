@@ -242,7 +242,11 @@ export class WindowedSheetController {
     rowids?.forEach((id, i) => this.rowidAt.set(startRow + i, id));
     // Formatting is derived, not stored per cell — so it is re-applied every
     // time a band is painted. Without this a highlight vanishes on scroll.
-    this.applyFormats(startRow, values.length);
+    //
+    // `rows` is passed through rather than read back: we just wrote these
+    // values, so calling getValue() per row would be 400 round-trips into
+    // Univer to learn what we already know.
+    this.applyFormats(startRow, rows);
   }
 
   private clearRows(a: number, b: number) {
@@ -569,12 +573,15 @@ export class WindowedSheetController {
    * 100k-row sheet for a few bytes of storage.
    */
   setFormatRules(rules: FormatRule[]) {
+    const had = this.formatRules.length;
     this.formatRules = Array.isArray(rules) ? rules : [];
     this.applyStaticFormats();
-    // Repaint the visible band so the change is immediate rather than
-    // appearing only once the user scrolls.
-    const { start, end } = this.loaded;
-    if (end > start) this.applyFormats(start, end - start);
+    // Repaint so the change shows now rather than on the next scroll. Done by
+    // refetching rather than styling in place: this method has no row values in
+    // hand, and repainting routes through writeRows, which applies the rules on
+    // exactly the same code path a scroll does. One path, so the two cannot
+    // drift apart.
+    if (this.formatRules.length || had) void this.refresh();
   }
 
   /** Sheet-level rules (frozen panes, merges) — applied once, not per band. */
@@ -603,12 +610,17 @@ export class WindowedSheetController {
    * what makes it survive scrolling. Highlights are evaluated against the
    * values just painted — no extra query.
    */
-  private applyFormats(startRow: number, count: number) {
-    if (!this.formatRules.length || count <= 0) return;
+  private applyFormats(startRow: number, rows: SheetRow[]) {
+    if (!this.formatRules.length || !rows.length) return;
     const sheet = this.sheet();
     if (!sheet) return;
-    const endRow = startRow + count - 1;
+    const endRow = startRow + rows.length - 1;
 
+    // MUTED, like every other controller write. Styling emits its own mutation,
+    // and an unmuted one would be captured by attachEditCapture as a user edit
+    // — the controller would then try to persist a highlight as cell DATA. Same
+    // reason the eviction pass is muted: our writes must never look like typing.
+    this.mute(() => {
     for (const rule of this.formatRules) {
       try {
         if (rule.action === 'highlight_rows_where') {
@@ -617,11 +629,13 @@ export class WindowedSheetController {
             (c) => c.toLowerCase() === String(column).toLowerCase()
           );
           if (col === -1) continue;
+          // Evaluated against the values just painted — no read-back.
           const hits: number[] = [];
-          for (let r = startRow; r <= endRow; r++) {
-            const v = sheet.getRange(r, col)?.getValue();
-            if (matchesCondition(v, String(operator), value)) hits.push(r);
-          }
+          rows.forEach((row, i) => {
+            if (matchesCondition(row[col], String(operator), value)) {
+              hits.push(startRow + i);
+            }
+          });
           // One rectangle per contiguous run, not one per cell: a 500-row
           // highlight is a handful of commands instead of thousands.
           for (const run of groupContiguous(hits)) {
@@ -646,6 +660,7 @@ export class WindowedSheetController {
         }
       } catch { /* one bad rule must not stop the rest, or the paint */ }
     }
+    });
   }
 
   /** True if edits are queued or in flight — used to warn before navigating away. */
