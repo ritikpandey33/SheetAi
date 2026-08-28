@@ -1,10 +1,11 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
-import { useParams } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router-dom';
 import { SpreadsheetShell } from '../components/spreadsheet/SpreadsheetShell';
 import { ExportButton } from '../components/spreadsheet/ExportButton';
 import { ChatPanel } from '../components/chat/ChatPanel';
 import { useChatLayout, ChatResizeHandle, ChatReopenButton } from '../components/chat/ChatDock';
 import { AttachmentBar } from '../components/spreadsheet/AttachmentBar';
+import { useUiStore } from '../stores/uiStore';
 import {
   attachFile,
   attachErrorMessage,
@@ -56,6 +57,7 @@ type SaveStatus = 'saved' | 'unsaved' | 'saving' | 'error';
 
 export const SheetPage = () => {
   const { projectId, sheetId } = useParams();
+  const navigate = useNavigate();
   const { projects } = useProjectStore();
   const [sheetData, setSheetData] = useState<any>(null);
   const [sheetName, setSheetName] = useState<string>('Loading...');
@@ -67,6 +69,16 @@ export const SheetPage = () => {
 
   // Width / fullscreen / hidden for the chat panel, persisted across sessions.
   const chat = useChatLayout();
+
+  // Focus mode hides the projects sidebar and the top nav, so the sheet and
+  // chat get the whole window. Lives in a store because the chrome it hides is
+  // rendered by Layout, above this page.
+  const focusMode = useUiStore((s) => s.focusMode);
+  const setFocusMode = useUiStore((s) => s.setFocusMode);
+
+  // Leaving the sheet must always restore the nav — otherwise the Dashboard
+  // renders with no way to navigate anywhere and the app looks broken.
+  useEffect(() => () => setFocusMode(false), [setFocusMode]);
 
   // Extra tables attached to this sheet. They live server-side in the same
   // DuckDB connection as the sheet, so the AI can JOIN them.
@@ -113,13 +125,19 @@ export const SheetPage = () => {
       if ((e.ctrlKey || e.metaKey) && e.key === '/') {
         e.preventDefault();
         chat.setMode(chat.mode === 'hidden' ? 'normal' : 'hidden');
-      } else if (e.key === 'Escape' && chat.mode === 'full') {
-        chat.setMode('normal');
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setFocusMode(!focusMode);
+      } else if (e.key === 'Escape') {
+        // Layered on purpose: Escape backs out of one thing at a time, the
+        // innermost first, rather than dumping the user all the way out.
+        if (chat.mode === 'full') chat.setMode('normal');
+        else if (focusMode) setFocusMode(false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [chat.mode, chat.setMode]);
+  }, [chat.mode, chat.setMode, focusMode, setFocusMode]);
 
   // Dispose the mutation listener + timers on unmount
   useEffect(() => {
@@ -352,16 +370,64 @@ export const SheetPage = () => {
     <div className="flex flex-1 min-h-0 w-full flex-col bg-white">
       {/* Top header bar for the sheet */}
       <div className="h-12 border-b border-border flex items-center px-4 justify-between bg-white shrink-0 shadow-sm z-10">
-        <div className="flex items-center gap-3">
-          <span className="text-[13px] font-medium text-text-primary bg-hover px-2 py-1 rounded-md">
-            {projectName}
-          </span>
+        <div className="flex items-center gap-3 min-w-0">
+          {/* In focus mode this bar is the ONLY navigation left on screen, so
+              the breadcrumb has to actually go somewhere. */}
+          <button
+            onClick={() => {
+              if (!focusMode) return;
+              setFocusMode(false);
+              navigate('/');
+            }}
+            disabled={!focusMode}
+            className={`text-[13px] font-medium text-text-primary bg-hover px-2 py-1 rounded-md shrink-0 ${
+              focusMode ? 'hover:bg-border cursor-pointer' : 'cursor-default'
+            }`}
+            title={focusMode ? 'Leave focus mode and go to projects' : undefined}
+          >
+            {focusMode ? '← ' : ''}{projectName}
+          </button>
           <span className="text-border-input">/</span>
-          <span className="text-[13px] font-medium text-text-secondary">
+          <span className="text-[13px] font-medium text-text-secondary truncate">
             {sheetName}
           </span>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 shrink-0">
+          {/* Focus mode: hide the projects panel and the top nav so the grid
+              gets the window. The sheet is what people came to look at; by
+              default it renders in whatever is left over after three panels
+              have taken their share. */}
+          <button
+            onClick={() => setFocusMode(!focusMode)}
+            className={`flex items-center gap-1.5 text-[12px] font-medium border rounded-md px-2.5 py-1 transition-colors ${
+              focusMode
+                ? 'border-accent-green text-accent-green bg-accent-green/5'
+                : 'border-border text-text-secondary hover:text-text-primary hover:bg-hover'
+            }`}
+            title={
+              focusMode
+                ? 'Exit focus mode (Esc) — brings back the projects panel and top nav'
+                : 'Focus mode (Ctrl+Shift+F) — hide the projects panel and top nav'
+            }
+            aria-pressed={focusMode}
+          >
+            {focusMode ? (
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <polyline points="4 14 10 14 10 20" />
+                <polyline points="20 10 14 10 14 4" />
+                <line x1="14" y1="10" x2="21" y2="3" />
+                <line x1="3" y1="21" x2="10" y2="14" />
+              </svg>
+            ) : (
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <polyline points="15 3 21 3 21 9" />
+                <polyline points="9 21 3 21 3 15" />
+                <line x1="21" y1="3" x2="14" y2="10" />
+                <line x1="3" y1="21" x2="10" y2="14" />
+              </svg>
+            )}
+            {focusMode ? 'Exit focus' : 'Focus'}
+          </button>
           {sheetId && sheetData && (
             <ExportButton
               sheetId={sheetId}
