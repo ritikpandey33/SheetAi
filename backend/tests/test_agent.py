@@ -208,3 +208,17 @@ def test_a_write_that_changes_nothing_is_not_proposed():
     out = asyncio.run(A.write_sql(ctx, "tidy a", 'UPDATE base_raw SET "a" = "a"'))
     assert out.startswith("NO-OP")
     assert not deps.committed, "a no-op must not commit a delta"
+
+
+def test_the_instructions_forbid_repairing_a_value_it_cannot_read():
+    """Observed with gpt-5.6-luna on a real sheet: asked to clean Qty, it turned
+    the three `1 1` values into `11` and called them "unambiguous". They are not
+    — 1 1 could be eleven, a typo for one, or two quantities in one cell.
+
+    The deleted transform whitelist made this structurally impossible: no
+    function could produce 11 from "1 1". With open SQL the only guard is the
+    instruction, so the instruction has to name the case."""
+    i = A.agent._instructions
+    i = i if isinstance(i, str) else str(i)
+    assert '"1 1"' in i, "the observed failure case must be named explicitly"
+    assert "is a guess" in i.lower() or "IS A GUESS" in i
