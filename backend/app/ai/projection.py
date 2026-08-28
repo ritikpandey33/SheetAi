@@ -808,6 +808,23 @@ def get_base_projection(
     return result
 
 
+def evict(base_file_url: str) -> None:
+    """Drop the cached projection for a base file and close its connection.
+
+    Called before a base file is deleted. DuckDB holds the Parquet open, and on
+    Windows an open handle makes os.remove fail outright — so eviction is not a
+    tidiness step, it is what makes deletion possible at all.
+    """
+    hit = _base_cache.pop(base_file_url, None)
+    if hit is None:
+        return
+    (con, _columns, _meta), _version = hit
+    try:
+        con.close()
+    except duckdb.Error:
+        pass
+
+
 def run_queries_base(
     base_file_url: str,
     headers: list[str],

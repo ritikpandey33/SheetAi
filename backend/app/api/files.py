@@ -17,6 +17,7 @@ from app.files.sheet_builder import detect_tables, create_multi_sheet_snapshot
 from app.files.ingest import ingest_csv_to_base, base_file_key
 from app.files.base_sheet import base_from_univer
 from app.files.base_store import get_base_file_store
+from app.db.cleanup import purge_file
 
 router = APIRouter()
 
@@ -516,3 +517,33 @@ async def extract_for_chat(
     combined_markdown = "\n\n---\n\n".join(parts)
 
     return {"markdown": combined_markdown, "file_count": len(results)}
+
+
+# ── Delete ───────────────────────────────────────────────────────────────
+
+@router.delete("/{file_id}")
+async def delete_file(
+    file_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete an uploaded file and the sheet(s) built from it.
+
+    A workspace you cannot clear out is one people stop trusting with real
+    files: the only way to undo a bad upload was to delete the whole project.
+
+    This removes the sheet, its delta log, its chat history and its Parquet
+    base file. There is no soft delete and no trash — see the confirmation in
+    the UI, which is where the "are you sure" belongs.
+    """
+    result = await db.execute(
+        select(File).where(File.id == file_id, File.user_id == current_user.id)
+    )
+    db_file = result.scalars().first()
+    if not db_file:
+        raise HTTPException(status_code=404, detail="File not found")
+
+    name = db_file.original_filename
+    sheets = await purge_file(db, db_file)
+    await db.commit()
+    return {"deleted": True, "filename": name, "sheets_deleted": sheets}

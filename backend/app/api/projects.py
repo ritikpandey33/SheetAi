@@ -6,6 +6,7 @@ from typing import List
 from uuid import UUID, uuid4
 
 from app.db.session import get_db
+from app.db.cleanup import purge_project
 from app.db.models import Project, Sheet, User
 from app.schemas.projects import ProjectCreate, ProjectResponse, TemplateRequest, TemplateResponse
 from app.dependencies import get_current_user
@@ -155,6 +156,9 @@ async def delete_project(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    await db.delete(project)
+    # Not db.delete(project): the relationships carry no cascade, so that left
+    # every sheet, delta and base file behind — and in an async session the
+    # cascade load raises MissingGreenlet before it gets that far.
+    await purge_project(db, project)
     await db.commit()
 

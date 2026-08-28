@@ -42,6 +42,7 @@ interface ProjectState {
   fetchProjects: () => Promise<void>;
   createProject: (name: string) => Promise<Project | null>;
   deleteProject: (id: string) => Promise<boolean>;
+  deleteFile: (id: string) => Promise<boolean>;
 }
 
 export const useProjectStore = create<ProjectState>((set) => ({
@@ -86,6 +87,28 @@ export const useProjectStore = create<ProjectState>((set) => ({
       return true;
     } catch (err: any) {
       set({ error: err.response?.data?.detail || 'Failed to delete project', isLoading: false });
+      return false;
+    }
+  },
+
+  // Removes the file AND the sheet built from it — in the sidebar they are one
+  // row, so the store prunes both rather than leaving a sheet the UI can no
+  // longer show but SheetPage would still happily load.
+  deleteFile: async (id: string) => {
+    set({ isLoading: true, error: null });
+    try {
+      await api.delete(`/api/files/${id}`);
+      set((state) => ({
+        projects: state.projects.map((p) => ({
+          ...p,
+          files: (p.files || []).filter((f) => f.id !== id),
+          sheets: (p.sheets || []).filter((s) => s.file_id !== id),
+        })),
+        isLoading: false,
+      }));
+      return true;
+    } catch (err: any) {
+      set({ error: err.response?.data?.detail || 'Failed to delete file', isLoading: false });
       return false;
     }
   }

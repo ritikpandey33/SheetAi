@@ -3,6 +3,7 @@ import { useProjectStore, type TablePreview } from '../../stores/projectStore';
 import { Folder, ChevronRight, ChevronDown, Plus, FileSpreadsheet, MoreHorizontal, Trash2, Upload, RefreshCw } from 'lucide-react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { TablePreviewModal } from './TablePreviewModal';
+import { ConfirmDialog } from './ConfirmDialog';
 import api from '../../services/api';
 
 interface ProjectListProps {
@@ -10,7 +11,7 @@ interface ProjectListProps {
 }
 
 export const ProjectList = ({ onUploadClick }: ProjectListProps) => {
-  const { projects, fetchProjects, createProject, deleteProject } = useProjectStore();
+  const { projects, fetchProjects, createProject, deleteProject, deleteFile } = useProjectStore();
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
   const [isCreating, setIsCreating] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
@@ -28,6 +29,16 @@ export const ProjectList = ({ onUploadClick }: ProjectListProps) => {
 
   // Track which files we're polling for status
   const pollingRef = useRef<Set<string>>(new Set());
+
+  // Pending destructive action. Deleting removes the Parquet base file from
+  // disk — there is no trash to recover it from — so it goes through a dialog
+  // that names what is lost.
+  const [confirmTarget, setConfirmTarget] = useState<
+    | { kind: 'project'; id: string; name: string }
+    | { kind: 'file'; id: string; name: string; projectId: string; sheetIds: string[] }
+    | null
+  >(null);
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
     fetchProjects();
@@ -125,12 +136,30 @@ export const ProjectList = ({ onUploadClick }: ProjectListProps) => {
     setIsCreating(false);
   };
 
-  const handleDeleteProject = async (projectId: string) => {
-    setMenuOpenFor(null);
-    if (location.pathname.includes(projectId)) {
-      navigate('/');
+  const runDelete = async () => {
+    if (!confirmTarget) return;
+    setDeleting(true);
+    // Navigate away FIRST if the thing being deleted is what's on screen.
+    // SheetPage polls rows; leaving it mounted over a deleted sheet turns the
+    // grid into a wall of 404s instead of a clean exit.
+    const viewingIt =
+      confirmTarget.kind === 'project'
+        ? location.pathname.includes(confirmTarget.id)
+        : confirmTarget.sheetIds.some((id) => location.pathname.includes(id));
+    if (viewingIt) {
+      navigate(confirmTarget.kind === 'file' ? `/projects/${confirmTarget.projectId}` : '/');
     }
-    await deleteProject(projectId);
+
+    const ok =
+      confirmTarget.kind === 'project'
+        ? await deleteProject(confirmTarget.id)
+        : await deleteFile(confirmTarget.id);
+
+    setDeleting(false);
+    setConfirmTarget(null);
+    // A failure leaves the store's error set and the row still there, which is
+    // the honest outcome — re-syncing hides a delete that didn't happen.
+    if (ok) fetchProjects();
   };
 
   const handleReprocessFile = async (fileId: string, fileName: string) => {
@@ -255,7 +284,10 @@ export const ProjectList = ({ onUploadClick }: ProjectListProps) => {
                     </button>
                     <div className="border-t border-border my-1" />
                     <button
-                      onClick={() => handleDeleteProject(project.id)}
+                      onClick={() => {
+                        setMenuOpenFor(null);
+                        setConfirmTarget({ kind: 'project', id: project.id, name: project.name });
+                      }}
                       className="flex items-center gap-2 w-full px-3 py-[6px] text-[12.5px] text-red-500 hover:bg-red-50 transition-colors"
                     >
                       <Trash2 size={13} />
@@ -356,6 +388,30 @@ export const ProjectList = ({ onUploadClick }: ProjectListProps) => {
                                 <RefreshCw size={12} />
                               </button>
                             )}
+
+                            {/* Delete. Shown for EVERY file, including one that
+                                failed to parse or is still processing — a bad
+                                upload is exactly the thing users most want to
+                                get rid of, and until now the only way was to
+                                delete the whole project. */}
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setConfirmTarget({
+                                  kind: 'file',
+                                  id: file.id,
+                                  name: file.original_filename,
+                                  projectId: project.id,
+                                  sheetIds: (project.sheets || [])
+                                    .filter((sh) => sh.file_id === file.id)
+                                    .map((sh) => sh.id),
+                                });
+                              }}
+                              className="opacity-0 group-hover/file:opacity-100 text-text-muted hover:text-red-500 p-0.5 rounded transition-all flex-shrink-0 ml-0.5"
+                              title="Delete file"
+                            >
+                              <Trash2 size={12} />
+                            </button>
                           </div>
                         );
                       })}
@@ -375,6 +431,32 @@ export const ProjectList = ({ onUploadClick }: ProjectListProps) => {
             </div>
           ))}
         </div>
+      )}
+
+      {confirmTarget && (
+        <ConfirmDialog
+          title={confirmTarget.kind === 'project' ? 'Delete project?' : 'Delete file?'}
+          busy={deleting}
+          onCancel={() => setConfirmTarget(null)}
+          onConfirm={runDelete}
+          body={
+            confirmTarget.kind === 'project' ? (
+              <>
+                <span className="font-medium text-text-primary">{confirmTarget.name}</span> and
+                every file, sheet, chat and change inside it will be permanently deleted. This
+                cannot be undone.
+              </>
+            ) : (
+              <>
+                <span className="font-medium text-text-primary">{confirmTarget.name}</span>
+                {confirmTarget.sheetIds.length > 0
+                  ? ', its sheet, and every change and chat on that sheet'
+                  : ''}{' '}
+                will be permanently deleted. This cannot be undone.
+              </>
+            )
+          }
+        />
       )}
 
       {/* Table Preview Modal */}
