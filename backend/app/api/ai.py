@@ -24,7 +24,8 @@ from app.ai.prompt_builder import build_prompt
 from app.ai.planner import call_gpt
 from app.ai.validators import validate_actions, SERVER_SIDE_TOOLS, FORMAT_ACTIONS
 from app.ai.product_help import get_product_help
-from app.ai.sheet_tools import render_profiles
+from app.ai.sheet_tools import render_attachments, render_profiles
+from app.files.attachments import get_sheet_attachments
 from app.ai.projection import (
     run_queries_base,
     get_base_projection,
@@ -273,11 +274,15 @@ async def ai_chat(
     # Deltas at the START of this turn: reads (schema + run_sql) see the current
     # committed state. Writes later in the turn append on top.
     base_deltas = await get_deltas(db, sheet.id)
+    # Extra tables the user attached to this sheet. Loaded into the same DuckDB
+    # connection as `sheet`, so "match these against my vendor list" is a JOIN.
+    base_attachments = await get_sheet_attachments(db, sheet.id)
 
     context_dict = None
     if sheet.base_file_url:
         _con, base_cols, base_meta = await asyncio.to_thread(
-            get_base_projection, sheet.base_file_url, base_headers, sheet.name, base_deltas
+            get_base_projection, sheet.base_file_url, base_headers, sheet.name,
+            base_deltas, base_attachments,
         )
         sample = await asyncio.to_thread(read_window, sheet.base_file_url, base_deltas, 0, 5)
         context_dict = {
@@ -292,7 +297,8 @@ async def ai_chat(
                 c["header"] for c in base_cols
                 if c["sql_type"] == "VARCHAR" and c["numeric"] > 0
             ],
-            "column_profiles": render_profiles(base_cols, base_meta),
+            "column_profiles": render_profiles(base_cols, base_meta)
+            + render_attachments(base_meta.get("attachments") or []),
         }
     history_result = await db.execute(
         select(ChatMessage)
@@ -406,6 +412,7 @@ async def ai_chat(
                             sheet.name,
                             base_deltas,
                             reads,
+                            base_attachments,
                         )
                         executed_sql.extend(records)
                         parts.append(out)
@@ -561,6 +568,7 @@ async def ai_chat(
             con, columns, _m = await asyncio.to_thread(
                 get_base_projection,
                 sheet.base_file_url, base_headers, sheet.name, cur_deltas,
+                base_attachments,
             )
             entries, _count = await asyncio.to_thread(
                 compute_write, con, columns, a["name"], a.get("params", {})

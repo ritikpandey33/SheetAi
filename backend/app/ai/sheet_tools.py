@@ -238,3 +238,30 @@ def render_profiles(columns: list[dict], meta: dict) -> str:
 
     return "\n".join(lines)
 
+
+
+def render_attachments(attached: list[dict]) -> str:
+    """Tell the model which OTHER tables it can query and join against.
+
+    Columns only, no statistics. An attachment is reference data the user is
+    matching against, not the thing being analysed, so profiling it would spend
+    prompt budget (and a full scan per column) on data that mostly needs to be
+    joined, not described. If the model wants to know what is in one, it can
+    ask with read_sql — which is one round trip, paid only when it matters.
+    """
+    if not attached:
+        return ""
+
+    lines = [
+        "",
+        "ATTACHED TABLES - extra files the user added to this sheet. They live "
+        "in the same database, so you can JOIN them to `sheet` directly. They "
+        "are READ-ONLY: never write to one.",
+    ]
+    for a in attached:
+        cols = ", ".join(f'"{c}"' for c in a.get("columns", []))
+        lines.append(
+            f'- {a["table_name"]}  ({a.get("row_count", 0)} rows, '
+            f'from {a.get("filename", "?")})\n    columns: {cols}'
+        )
+    return "\n".join(lines) + "\n"

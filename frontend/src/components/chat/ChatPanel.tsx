@@ -116,6 +116,8 @@ interface ChatPanelProps {
   isFullscreen?: boolean;
   onToggleFullscreen?: () => void;
   onHide?: () => void;
+  /** Tables the AI can query on this sheet, offered as `@` completions. */
+  tables?: { name: string; hint: string }[];
 }
 
 const ACCEPTED_TYPES = '.pdf,.png,.jpg,.jpeg,.webp';
@@ -143,6 +145,7 @@ export const ChatPanel = ({
   isFullscreen = false,
   onToggleFullscreen,
   onHide,
+  tables = [],
 }: ChatPanelProps) => {
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [input, setInput] = useState('');
@@ -170,6 +173,10 @@ export const ChatPanel = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
+  // The `@word` being typed at the caret, or null. Attached tables have names
+  // the model uses in SQL (`vendors`) that a person has no way to guess, so
+  // this is how they learn what they can refer to.
+  const [mention, setMention] = useState<{ query: string; start: number } | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   // ── Per-session document context persistence ──────────────────────────────
@@ -673,7 +680,60 @@ export const ChatPanel = ({
     agentMode, runAgent,
   ]);
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
+  // ── `@` table mentions ───────────────────────────────────────────────────
+
+  const matches = mention
+    ? tables.filter((t) => t.name.toLowerCase().startsWith(mention.query.toLowerCase()))
+    : [];
+
+  /** Track an `@word` at the caret. Only fires directly after whitespace or at
+   *  the start, so an email address in a question doesn't open the menu. */
+  const syncMention = (value: string, caret: number) => {
+    const upto = value.slice(0, caret);
+    const at = upto.lastIndexOf('@');
+    if (at === -1 || (at > 0 && !/\s/.test(upto[at - 1]))) {
+      setMention(null);
+      return;
+    }
+    const query = upto.slice(at + 1);
+    if (/[\s@]/.test(query)) {
+      setMention(null);
+      return;
+    }
+    setMention({ query, start: at });
+  };
+
+  const applyMention = (name: string) => {
+    if (!mention) return;
+    const before = input.slice(0, mention.start);
+    const after = input.slice(mention.start + 1 + mention.query.length);
+    const next = `${before}${name}${after.startsWith(' ') ? '' : ' '}${after}`;
+    setInput(next);
+    setMention(null);
+    // Caret goes after the inserted name, not to the end — people mention a
+    // table mid-sentence at least as often as at the end.
+    const caret = before.length + name.length + 1;
+    requestAnimationFrame(() => {
+      composerRef.current?.focus();
+      composerRef.current?.setSelectionRange(caret, caret);
+    });
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // The menu owns Enter/Tab/Escape while it is open, or picking a table
+    // would send the message instead.
+    if (mention && matches.length) {
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        applyMention(matches[0].name);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setMention(null);
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSend();
@@ -1021,7 +1081,32 @@ export const ChatPanel = ({
 
           {/* Composer */}
           <div className="border-t border-border shrink-0" onPaste={handlePaste}>
-            <div className={`p-2 w-full ${isFullscreen ? 'max-w-[820px] mx-auto' : ''}`}>
+            <div className={`relative p-2 w-full ${isFullscreen ? 'max-w-[820px] mx-auto' : ''}`}>
+              {/* `@` table picker. Attached tables carry names the model uses
+                  in SQL (`vendors`) that a person has no way to guess, so this
+                  is where they find out what they can point at. Mousedown, not
+                  click: the textarea's blur fires first and would close it. */}
+              {mention && matches.length > 0 && (
+                <div className="absolute bottom-full left-2 right-2 mb-1 z-30 bg-white border border-border rounded-lg shadow-lg py-1 max-h-[180px] overflow-y-auto">
+                  {matches.map((t, i) => (
+                    <button
+                      key={t.name}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyMention(t.name);
+                      }}
+                      className={`w-full text-left px-2.5 py-1.5 hover:bg-hover ${
+                        i === 0 ? 'bg-hover/60' : ''
+                      }`}
+                      type="button"
+                    >
+                      <span className="text-[11.5px] font-medium text-text-primary">{t.name}</span>
+                      <span className="text-[10px] text-text-muted ml-1.5">{t.hint}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
               {/* Document context badge (scoped to this conversation) */}
               {docContext && attachedFiles.length === 0 && (
                 <div className="flex items-center gap-1 bg-[#EEF4FF] border border-[#C7D9FF] rounded-md px-1.5 py-[3px] mb-1.5">
@@ -1085,8 +1170,12 @@ export const ChatPanel = ({
                 <textarea
                   ref={composerRef}
                   value={input}
-                  onChange={(e) => setInput(e.target.value)}
+                  onChange={(e) => {
+                    setInput(e.target.value);
+                    syncMention(e.target.value, e.target.selectionStart ?? 0);
+                  }}
                   onKeyDown={handleKeyDown}
+                  onBlur={() => setMention(null)}
                   placeholder={agentMode ? 'Describe the job — e.g. clean this sheet…' : 'Ask AI or attach a document…'}
                   rows={1}
                   className="w-full bg-transparent border-none outline-none resize-none text-[12px] leading-[20px] text-text-primary placeholder:text-text-muted overflow-y-auto"

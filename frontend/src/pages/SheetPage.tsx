@@ -4,6 +4,13 @@ import { SpreadsheetShell } from '../components/spreadsheet/SpreadsheetShell';
 import { ExportButton } from '../components/spreadsheet/ExportButton';
 import { ChatPanel } from '../components/chat/ChatPanel';
 import { useChatLayout, ChatResizeHandle, ChatReopenButton } from '../components/chat/ChatDock';
+import { AttachmentBar } from '../components/spreadsheet/AttachmentBar';
+import {
+  attachFile,
+  attachErrorMessage,
+  removeAttachment,
+  type Attachment,
+} from '../services/attachments';
 import { useProjectStore } from '../stores/projectStore';
 import { executeActions } from '../services/commandExecutor';
 import type { ActionItem, ExecutionResult } from '../services/commandExecutor';
@@ -60,6 +67,13 @@ export const SheetPage = () => {
 
   // Width / fullscreen / hidden for the chat panel, persisted across sessions.
   const chat = useChatLayout();
+
+  // Extra tables attached to this sheet. They live server-side in the same
+  // DuckDB connection as the sheet, so the AI can JOIN them.
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [attaching, setAttaching] = useState<string | null>(null);
+  const [attachError, setAttachError] = useState<string | null>(null);
+  const [dragging, setDragging] = useState(false);
 
   const univerInstanceRef = useRef<Univer | null>(null);
   const sheetIdRef = useRef<string | null>(null);
@@ -124,6 +138,9 @@ export const SheetPage = () => {
     try {
       const response = await api.get(`/api/sheets/${sheetId}`);
       setSheetName(response.data.name);
+      // Attachments arrive with the sheet rather than on a second request —
+      // they are needed on first paint, not on demand.
+      setAttachments(response.data.attachments ?? []);
 
       // Values live in a columnar base file, not a document. Declare the full
       // row count so the scrollbar is real, but only populate a first window;
@@ -282,6 +299,47 @@ export const SheetPage = () => {
     []
   );
 
+  // ── Attachments ──────────────────────────────────────────────────────────
+
+  const handleAttach = useCallback(
+    async (files: File[]) => {
+      if (!sheetId || !files.length) return;
+      setAttachError(null);
+      // One at a time and sequential: each upload rebuilds the sheet's DuckDB
+      // projection server-side, so firing three at once would pay for three
+      // rebuilds and race over the same cache entry.
+      for (const file of files) {
+        setAttaching(file.name);
+        try {
+          const added = await attachFile(sheetId, file);
+          setAttachments((prev) => [...prev, added]);
+        } catch (e) {
+          setAttachError(attachErrorMessage(e));
+          break;
+        } finally {
+          setAttaching(null);
+        }
+      }
+    },
+    [sheetId]
+  );
+
+  const handleRemoveAttachment = useCallback(
+    async (a: Attachment) => {
+      if (!sheetId) return;
+      // Optimistic: the row is gone from the user's point of view the moment
+      // they click. Restored if the server disagrees.
+      setAttachments((prev) => prev.filter((x) => x.id !== a.id));
+      try {
+        await removeAttachment(sheetId, a.id);
+      } catch (e) {
+        setAttachments((prev) => [...prev, a]);
+        setAttachError(attachErrorMessage(e));
+      }
+    },
+    [sheetId]
+  );
+
   // ── Save status indicator ────────────────────────────────────────────────
   const statusView: Record<SaveStatus, { text: string; className: string }> = {
     saved:   { text: 'Saved',                     className: 'text-text-muted' },
@@ -326,8 +384,52 @@ export const SheetPage = () => {
         </div>
       </div>
 
-      {/* Main content area: spreadsheet + chat panel */}
-      <div className="relative flex flex-1 min-h-0 w-full">
+      {/* Tables attached to this sheet, if any */}
+      <AttachmentBar
+        attachments={attachments}
+        busyName={attaching}
+        error={attachError}
+        onRemove={handleRemoveAttachment}
+        onDismissError={() => setAttachError(null)}
+      />
+
+      {/* Main content area: spreadsheet + chat panel.
+          Dropping a file here attaches it as a second table rather than
+          replacing the sheet — "add this vendor list" almost always means
+          bring it alongside, not overwrite what I am looking at. */}
+      <div
+        className="relative flex flex-1 min-h-0 w-full"
+        onDragOver={(e) => {
+          // Both preventDefaults are required: without the dragover one the
+          // browser refuses the drop entirely and navigates to the file.
+          if (e.dataTransfer.types.includes('Files')) {
+            e.preventDefault();
+            setDragging(true);
+          }
+        }}
+        onDragLeave={(e) => {
+          // Only when the pointer leaves the whole region — dragging across a
+          // child fires dragleave and would flicker the overlay off.
+          if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false);
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragging(false);
+          handleAttach(Array.from(e.dataTransfer.files || []));
+        }}
+      >
+        {dragging && (
+          <div className="absolute inset-0 z-40 flex items-center justify-center bg-white/80 border-2 border-dashed border-accent-green rounded-lg pointer-events-none">
+            <div className="text-center">
+              <div className="text-[15px] font-medium text-text-primary">
+                Drop to attach as a second table
+              </div>
+              <div className="text-[12px] text-text-muted mt-1">
+                .csv, .xlsx or .xls — your sheet is not replaced
+              </div>
+            </div>
+          </div>
+        )}
         {/* Spreadsheet area. Hidden rather than unmounted in fullscreen: Univer
             is expensive to build and would lose scroll position and the loaded
             window on every toggle. */}
@@ -376,6 +478,13 @@ export const SheetPage = () => {
                 onActionsReceived={handleActionsReceived}
                 onDataChanged={handleBaseDataChanged}
                 onFormatRules={handleFormatRules}
+                tables={[
+                  { name: 'sheet', hint: 'this sheet' },
+                  ...attachments.map((a) => ({
+                    name: a.table_name,
+                    hint: `${a.row_count.toLocaleString()} rows · ${a.filename}`,
+                  })),
+                ]}
                 isFullscreen={chat.mode === 'full'}
                 onToggleFullscreen={chat.toggleFullscreen}
                 onHide={chat.hide}

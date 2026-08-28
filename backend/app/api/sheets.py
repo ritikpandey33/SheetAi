@@ -1,8 +1,18 @@
 import asyncio
+import json
 import logging
 import os
-import json
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+import shutil
+import tempfile
+import uuid
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File as FastAPIFile,
+    HTTPException,
+    UploadFile,
+)
 from fastapi.responses import StreamingResponse, FileResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,10 +20,19 @@ from sqlalchemy.future import select
 from uuid import UUID
 
 from app.db.session import get_db
-from app.db.models import Sheet, User, Project
+from app.db.models import Sheet, SheetAttachment, User, Project
 from app.db.delta_log import get_deltas, append_deltas, revert_last_batch
 from app.files.base_reader import read_window
 from app.files.export import export_sheet, safe_filename, FORMATS, ExportError
+from app.files.attachments import (
+    attachment_file_key,
+    get_sheet_attachments,
+    table_name_from_filename,
+)
+from app.files.base_store import get_base_file_store
+from app.files.ingest import ingest_csv_to_base, ingest_rows_to_base, univer_to_rows
+from app.db.cleanup import release_base_file
+from app.ai import projection
 from app.ai.projection import get_base_projection
 from app.ai.sheet_writes import compute_write, WriteError
 from app.ai import agent as sheet_agent
@@ -47,6 +66,15 @@ async def get_sheet(
         # Presentation rules, re-applied by the renderer on every painted band.
         "format_rules": sheet.format_rules or [],
         "base_columns": [c.get("name") for c in (sheet.base_col_schema or [])],
+        # Extra tables attached to this sheet. Returned here so the grid can
+        # show them without a second round trip on every load.
+        "attachments": [_attachment_view(r) for r in (
+            await db.execute(
+                select(SheetAttachment)
+                .where(SheetAttachment.sheet_id == sheet.id)
+                .order_by(SheetAttachment.created_at)
+            )
+        ).scalars().all()],
     }
 
 
@@ -125,7 +153,8 @@ async def sheet_write(
     deltas = await get_deltas(db, sheet.id)
 
     con, columns, _meta = await asyncio.to_thread(
-        get_base_projection, sheet.base_file_url, headers, sheet.name, deltas
+        get_base_projection, sheet.base_file_url, headers, sheet.name, deltas,
+        await get_sheet_attachments(db, sheet.id),
     )
     try:
         entries, count = await asyncio.to_thread(
@@ -203,6 +232,7 @@ async def sheet_agent_start(
             headers=headers,
             sheet_name=sheet.name or "Sheet",
             db=db,
+            attachments=await get_sheet_attachments(db, sheet.id),
         )
     except Exception as e:
         logger.exception("agent run failed")
@@ -230,6 +260,7 @@ async def sheet_agent_resume(
             sheet_name=sheet.name or "Sheet",
             db=db,
             counted=counted,
+            attachments=await get_sheet_attachments(db, sheet.id),
         )
     except Exception as e:
         logger.exception("agent resume failed")
@@ -261,6 +292,7 @@ async def sheet_agent_stream(
     """
     sheet = await _base_sheet_or_404(sheet_id, current_user, db)
     headers = [c.get("name") for c in (sheet.base_col_schema or [])]
+    attachments = await get_sheet_attachments(db, sheet.id)
 
     async def events():
         try:
@@ -271,6 +303,7 @@ async def sheet_agent_stream(
                 headers=headers,
                 sheet_name=sheet.name or "Sheet",
                 db=db,
+                attachments=attachments,
             ):
                 yield _sse(ev)
         except Exception as e:                    # a failure must not just stop
@@ -333,3 +366,193 @@ async def sheet_export(
         media_type=spec["media"],
         filename=safe_filename(sheet.name or "sheet", spec["ext"]),
     )
+
+
+# ── Attachments: a second queryable table on a sheet ─────────────────────────
+#
+# See app/files/attachments.py for why these exist and why they are read-only.
+
+
+def _attachment_view(row: SheetAttachment) -> dict:
+    return {
+        "id": str(row.id),
+        "table_name": row.table_name,
+        "filename": row.original_filename,
+        "row_count": row.row_count,
+        "columns": [c.get("name") for c in (row.col_schema or [])],
+    }
+
+
+async def _claim_table_name(db: AsyncSession, sheet_id: UUID, filename: str) -> str:
+    taken = set(
+        (
+            await db.execute(
+                select(SheetAttachment.table_name).where(
+                    SheetAttachment.sheet_id == sheet_id
+                )
+            )
+        ).scalars().all()
+    )
+    return table_name_from_filename(filename, taken)
+
+
+async def _store_attachment(
+    db: AsyncSession,
+    sheet: Sheet,
+    user: User,
+    filename: str,
+    build,
+) -> dict:
+    """Shared tail of both upload paths: ingest -> publish -> row.
+
+    `build(dest_path)` writes the Parquet and returns the ingest info dict. The
+    two callers differ only in where the rows come from (a raw CSV, or a
+    workbook the browser parsed), so only that part is passed in.
+    """
+    attachment_id = uuid.uuid4()
+    tmp = os.path.join(tempfile.gettempdir(), f"attach_{attachment_id.hex}.parquet")
+    try:
+        info = await asyncio.to_thread(build, tmp)
+        url = await asyncio.to_thread(
+            get_base_file_store().put, tmp, attachment_file_key(attachment_id)
+        )
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    row = SheetAttachment(
+        id=attachment_id,
+        sheet_id=sheet.id,
+        user_id=user.id,
+        table_name=await _claim_table_name(db, sheet.id, filename),
+        original_filename=filename,
+        base_file_url=url,
+        col_schema=info["columns"],
+        row_count=info["row_count"],
+    )
+    db.add(row)
+    await db.commit()
+    return _attachment_view(row)
+
+
+@router.get("/{sheet_id}/attachments")
+async def list_attachments(
+    sheet_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    sheet = await _base_sheet_or_404(sheet_id, current_user, db)
+    rows = (
+        await db.execute(
+            select(SheetAttachment)
+            .where(SheetAttachment.sheet_id == sheet.id)
+            .order_by(SheetAttachment.created_at)
+        )
+    ).scalars().all()
+    return {"attachments": [_attachment_view(r) for r in rows]}
+
+
+@router.post("/{sheet_id}/attachments")
+async def add_csv_attachment(
+    sheet_id: UUID,
+    file: UploadFile = FastAPIFile(...),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Attach a CSV as a second table. The raw file is streamed into DuckDB
+    server-side — the same path a CSV sheet import takes."""
+    sheet = await _base_sheet_or_404(sheet_id, current_user, db)
+    filename = file.filename or "attachment.csv"
+    if not filename.lower().endswith(".csv"):
+        # XLSX arrives through /attachments/import, already parsed by the
+        # browser — the same split the sheet upload path uses.
+        raise HTTPException(
+            status_code=400, detail="Send CSV here; use /attachments/import for xlsx"
+        )
+
+    src = os.path.join(tempfile.gettempdir(), f"attach_src_{uuid.uuid4().hex}.csv")
+    with open(src, "wb") as out:
+        shutil.copyfileobj(file.file, out)
+    try:
+        result = await _store_attachment(
+            db, sheet, current_user, filename,
+            lambda dest: ingest_csv_to_base(src, dest),
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("attachment ingest failed")
+        raise HTTPException(status_code=400, detail=f"Could not read that file: {e}")
+    finally:
+        if os.path.exists(src):
+            try:
+                os.remove(src)
+            except OSError:
+                pass
+
+    # The cached projection has no such table yet. Dropping it here means the
+    # very next question rebuilds WITH the attachment, instead of the model
+    # being told a file it can see in the UI does not exist.
+    projection.evict(sheet.base_file_url)
+    return result
+
+
+class AttachmentImportRequest(BaseModel):
+    filename: str
+    # A Univer workbook snapshot, parsed in the browser (SheetJS), exactly like
+    # the xlsx sheet-import path.
+    sheet_data: dict
+
+
+@router.post("/{sheet_id}/attachments/import")
+async def add_parsed_attachment(
+    sheet_id: UUID,
+    body: AttachmentImportRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Attach a workbook the browser already parsed (xlsx/xls)."""
+    sheet = await _base_sheet_or_404(sheet_id, current_user, db)
+    try:
+        headers, rows = univer_to_rows(body.sheet_data)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not read that file: {e}")
+    if not headers:
+        raise HTTPException(status_code=400, detail="That file has no columns")
+
+    result = await _store_attachment(
+        db, sheet, current_user, body.filename or "attachment.xlsx",
+        lambda dest: ingest_rows_to_base(headers, rows, dest),
+    )
+    projection.evict(sheet.base_file_url)
+    return result
+
+
+@router.delete("/{sheet_id}/attachments/{attachment_id}")
+async def delete_attachment(
+    sheet_id: UUID,
+    attachment_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    sheet = await _base_sheet_or_404(sheet_id, current_user, db)
+    row = (
+        await db.execute(
+            select(SheetAttachment).where(
+                SheetAttachment.id == attachment_id,
+                SheetAttachment.sheet_id == sheet.id,
+            )
+        )
+    ).scalars().first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+
+    url = row.base_file_url
+    await db.delete(row)
+    await db.commit()
+    release_base_file(url)
+    projection.evict(sheet.base_file_url)
+    return {"deleted": True}

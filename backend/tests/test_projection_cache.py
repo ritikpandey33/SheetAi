@@ -83,6 +83,12 @@ def sql_write(sql, seq_start):
     return [{"seq": seq_start, "op": "sql", "payload": {"sql": sql}}]
 
 
+def cached_seq(base):
+    """Delta version of the cached projection. The cache stores
+    (attachment fingerprint, seq); only the seq matters here."""
+    return P._base_cache[base[0]][1][1]
+
+
 def shape(result):
     """Everything observable about a projection: the column profiles the model
     is shown, and the actual typed rows every query reads."""
@@ -176,11 +182,11 @@ def test_undo_rebuilds_rather_than_serving_the_advanced_projection(base):
     walk cannot reproduce it."""
     d1 = sql_write('ALTER TABLE base_raw DROP COLUMN "Country"', 1)
     warm(base, [[], d1])
-    assert P._base_cache[base[0]][1] == 1
+    assert cached_seq(base) == 1
 
     _con, columns, _ = get_base_projection(base[0], base[1], "S", [])
     assert [c["header"] for c in columns] == ["Vendor", "Qty", "Country", "Code"]
-    assert P._base_cache[base[0]][1] == 0
+    assert cached_seq(base) == 0
 
 
 def test_an_unbridgeable_gap_rebuilds(base):

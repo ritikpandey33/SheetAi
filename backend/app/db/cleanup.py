@@ -32,7 +32,16 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai import projection
-from app.db.models import ChatMessage, ChatSession, Export, File, Project, Sheet, SheetDelta
+from app.db.models import (
+    ChatMessage,
+    ChatSession,
+    Export,
+    File,
+    Project,
+    Sheet,
+    SheetAttachment,
+    SheetDelta,
+)
 from app.files import base_reader
 from app.files.base_store import get_base_file_store
 
@@ -95,10 +104,23 @@ async def purge_sheets(db: AsyncSession, sheets: list[Sheet]) -> None:
         await db.execute(delete(ChatMessage).where(ChatMessage.session_id.in_(session_ids)))
         await db.execute(delete(ChatSession).where(ChatSession.id.in_(session_ids)))
 
+    # Attachments own a Parquet file each, so they are read before they are
+    # deleted — the rows are what say which files to release.
+    attachments = (
+        await db.execute(
+            select(SheetAttachment).where(SheetAttachment.sheet_id.in_(sheet_ids))
+        )
+    ).scalars().all()
+
     await db.execute(delete(SheetDelta).where(SheetDelta.sheet_id.in_(sheet_ids)))
     await db.execute(delete(Export).where(Export.sheet_id.in_(sheet_ids)))
+    await db.execute(
+        delete(SheetAttachment).where(SheetAttachment.sheet_id.in_(sheet_ids))
+    )
     await db.execute(delete(Sheet).where(Sheet.id.in_(sheet_ids)))
 
+    for a in attachments:
+        release_base_file(a.base_file_url)
     for sheet in sheets:
         release_base_file(sheet.base_file_url)
 

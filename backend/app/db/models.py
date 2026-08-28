@@ -154,3 +154,32 @@ class Export(Base):
     format = Column(String, nullable=False) # xlsx | csv
     storage_url = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class SheetAttachment(Base):
+    """A SECOND table attached to a sheet, for lookups and joins.
+
+    "Add this vendor list to my sheet" is not one job but two: sometimes it
+    means append rows, and sometimes it means *bring another table alongside*
+    so the AI can match against it. The second is what this is for — the
+    attachment becomes a queryable table in the same DuckDB connection as
+    `sheet`, so the model can JOIN it without any new machinery.
+
+    Deliberately READ-ONLY: there is no delta log here. The sheet is the thing
+    being edited; an attachment is reference data. A user who wants to edit one
+    uploads it as its own sheet, which is a workflow that already exists.
+    """
+    __tablename__ = "sheet_attachments"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    sheet_id = Column(UUID(as_uuid=True), ForeignKey("sheets.id"), index=True, nullable=False)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"))
+    # The identifier the MODEL writes in SQL. Derived from the filename and
+    # deduplicated per sheet, because a name collision would silently shadow
+    # one table with another.
+    table_name = Column(String, nullable=False)
+    original_filename = Column(String, nullable=False)
+    base_file_url = Column(String, nullable=False)   # Parquet, same store as sheets
+    col_schema = Column(JSONB, nullable=True)
+    row_count = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)

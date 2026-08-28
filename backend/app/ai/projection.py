@@ -27,6 +27,7 @@ import io
 import re
 import time
 from collections import OrderedDict
+import logging
 from typing import Any, Optional
 
 import duckdb
@@ -38,6 +39,8 @@ from app.ai.sheet_tools import (
 )
 from app.ai.transforms import update_sql
 from app.files.base_store import get_base_file_store
+
+logger = logging.getLogger(__name__)
 
 TABLE = "sheet"
 
@@ -670,8 +673,50 @@ def _advance_profiles(
     return columns, meta
 
 
+def _attach_tables(
+    con: duckdb.DuckDBPyConnection, attachments: list[dict]
+) -> list[dict]:
+    """Load each attachment's Parquet as its own table in the SAME connection.
+
+    That co-location is the whole feature: once `vendors` sits beside `sheet`,
+    "match these against my vendor list" is an ordinary JOIN and needs no new
+    tool, no new write vocabulary, and no cross-database anything.
+
+    Must run BEFORE the filesystem is walled off — read_parquet needs file
+    access, and after _lock_down there is none. Returns the schema of each
+    table loaded, for the prompt.
+    """
+    loaded: list[dict] = []
+    for a in attachments:
+        name = a.get("table_name")
+        url = a.get("base_file_url")
+        if not name or not url:
+            continue
+        try:
+            path = get_base_file_store().readable_path(url)
+            con.execute(
+                f'CREATE OR REPLACE TABLE "{name}" AS SELECT * FROM read_parquet({_lit(path)})'
+            )
+            cols = [
+                r[0] for r in con.execute(f'DESCRIBE "{name}"').fetchall() if r[0] != ROWID
+            ]
+            rows = int(con.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0])
+        except (duckdb.Error, FileNotFoundError, ValueError):
+            # One unreadable attachment must not take the sheet down with it.
+            # The model simply won't be told about a table it cannot query.
+            logger.warning("could not attach %s (%s)", name, url, exc_info=True)
+            continue
+        loaded.append({"table_name": name, "columns": cols, "row_count": rows,
+                       "filename": a.get("original_filename") or name})
+    return loaded
+
+
 def _build_from_base(
-    base_file_url: str, headers: list[str], sheet_name: str, deltas: list[dict]
+    base_file_url: str,
+    headers: list[str],
+    sheet_name: str,
+    deltas: list[dict],
+    attachments: Optional[list[dict]] = None,
 ) -> tuple:
     """Base Parquet + deltas -> typed DuckDB tables. Returns (con, columns, meta).
 
@@ -701,16 +746,40 @@ def _build_from_base(
     # re-read from Parquet — deltas carry raw strings and must replay onto the
     # raw table, not the typed one. Costs memory, so BASE_CACHE_SIZE is small.
 
+    # Attachments load here, while the filesystem is still reachable.
+    attached = _attach_tables(con, attachments or [])
+
     # Data is materialized; kill file + network access for model SQL.
     _try_settings(con, ("SET disabled_filesystems='LocalFileSystem'",))
     _lock_down(con)
 
-    meta = {**meta, "build_ms": round((time.perf_counter() - started) * 1000, 1)}
+    meta = {
+        **meta,
+        "build_ms": round((time.perf_counter() - started) * 1000, 1),
+        "attachments": attached,
+    }
     return con, columns, meta
 
 
 def _base_version(deltas: list[dict]) -> int:
     return deltas[-1]["seq"] if deltas else 0
+
+
+def _attach_fingerprint(attachments: Optional[list[dict]]) -> tuple:
+    """Identity of the attachment SET, for cache invalidation.
+
+    Attachments are independent of the delta log, so the delta version alone
+    cannot see them change. Without this, attaching a file to a sheet whose
+    projection is already cached would appear to do nothing at all: the model
+    would keep querying a connection that has no such table, and report the
+    file as missing when it is sitting right there.
+    """
+    return tuple(
+        sorted(
+            (a.get("table_name") or "", a.get("base_file_url") or "")
+            for a in (attachments or [])
+        )
+    )
 
 
 def _advance_base(
@@ -756,6 +825,7 @@ def get_base_projection(
     headers: list[str],
     sheet_name: str | None = None,
     deltas: Optional[list[dict]] = None,
+    attachments: Optional[list[dict]] = None,
 ) -> tuple:
     """Cached (con, columns, meta) for a base-file sheet at its current delta
     version.
@@ -775,17 +845,30 @@ def get_base_projection(
     """
     deltas = deltas or []
     want = _base_version(deltas)
+    want_attach = _attach_fingerprint(attachments)
     hit = _base_cache.get(base_file_url)
 
     if hit is not None:
-        entry, have = hit
-        if have == want:
+        entry, (have_attach, have) = hit
+        # An attachment added or removed means tables the cached connection
+        # does not have (or has and shouldn't). It cannot be walked forward:
+        # the connection is locked out of the filesystem after build, so
+        # read_parquet is no longer available to it. Rebuild.
+        if have_attach != want_attach:
+            have = -1                                     # force the rebuild below
+        elif have == want:
             _base_cache.move_to_end(base_file_url)
             return entry
-        if have < want:
+        if 0 <= have < want:
             advanced = _advance_base(entry, sheet_name or "", deltas, have, want)
             if advanced is not None:
-                _base_cache[base_file_url] = (advanced, want)
+                # Attachment info is carried forward: an incremental walk does
+                # not touch those tables, and re-deriving it would need the
+                # filesystem this connection no longer has.
+                con_a, cols_a, meta_a = advanced
+                advanced = (con_a, cols_a,
+                            {**meta_a, "attachments": entry[2].get("attachments", [])})
+                _base_cache[base_file_url] = (advanced, (want_attach, want))
                 _base_cache.move_to_end(base_file_url)
                 return advanced
         # Backwards (undo) or unbridgeable — the cached tables cannot be walked
@@ -796,8 +879,10 @@ def get_base_projection(
             pass
         _base_cache.pop(base_file_url, None)
 
-    result = _build_from_base(base_file_url, headers, sheet_name or "", deltas)
-    _base_cache[base_file_url] = (result, want)
+    result = _build_from_base(
+        base_file_url, headers, sheet_name or "", deltas, attachments
+    )
+    _base_cache[base_file_url] = (result, (want_attach, want))
     _base_cache.move_to_end(base_file_url)
     while len(_base_cache) > BASE_CACHE_SIZE:
         _, ((old_con, _c, _m), _v) = _base_cache.popitem(last=False)
@@ -831,9 +916,12 @@ def run_queries_base(
     sheet_name: Optional[str],
     deltas: Optional[list[dict]],
     queries: list[dict],
+    attachments: Optional[list[dict]] = None,
 ) -> tuple[str, list[dict]]:
     """run_queries for base-file sheets, at the current delta version."""
-    con, _columns, meta = get_base_projection(base_file_url, headers, sheet_name, deltas)
+    con, _columns, meta = get_base_projection(
+        base_file_url, headers, sheet_name, deltas, attachments
+    )
     return _execute_queries(con, meta, queries)
 
 
@@ -843,6 +931,7 @@ def count_write_sql(
     sheet_name: Optional[str],
     deltas: Optional[list[dict]],
     sql: str,
+    attachments: Optional[list[dict]] = None,
 ) -> int:
     """Affected-row count for a model-written write, WITHOUT committing it.
 
@@ -859,7 +948,7 @@ def count_write_sql(
     """
     text = validate_sql(sql, allow_write=True)
     con, _columns, _meta = get_base_projection(
-        base_file_url, headers, sheet_name, deltas
+        base_file_url, headers, sheet_name, deltas, attachments
     )
     con.execute("BEGIN TRANSACTION")
     try:

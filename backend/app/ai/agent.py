@@ -54,7 +54,7 @@ from app.ai.projection import (
     run_queries_base,
     validate_sql,
 )
-from app.ai.sheet_tools import render_profiles
+from app.ai.sheet_tools import render_attachments, render_profiles
 from app.db.delta_log import append_deltas, get_deltas
 
 # An agent multiplies model calls against a reactive turn's two. This is the
@@ -150,6 +150,10 @@ class SheetDeps:
     headers: list[str]
     sheet_name: str
     db: AsyncSession
+    # Extra tables the user attached to this sheet, loaded alongside `sheet` in
+    # the same connection so a lookup is an ordinary JOIN. Read once per run:
+    # they change only through an explicit upload, unlike the delta log.
+    attachments: list[dict] = field(default_factory=list)
 
     # Filled in by the tools; read by the API layer to build the honest envelope.
     committed: list[WriteRecord] = field(default_factory=list)
@@ -278,8 +282,13 @@ async def sheet_schema(ctx: RunContext[SheetDeps]) -> str:
     _con, columns, meta = await asyncio.to_thread(
         get_base_projection,
         ctx.deps.base_file_url, ctx.deps.headers, ctx.deps.sheet_name, deltas,
+        ctx.deps.attachments,
     )
-    return "CURRENT SHEET\n" + render_profiles(columns, meta)
+    return (
+        "CURRENT SHEET\n"
+        + render_profiles(columns, meta)
+        + render_attachments(meta.get("attachments") or [])
+    )
 
 
 @agent.tool
@@ -298,7 +307,7 @@ async def read_sql(ctx: RunContext[SheetDeps], purpose: str, sql: str) -> str:
     out, records = await asyncio.to_thread(
         run_queries_base,
         ctx.deps.base_file_url, ctx.deps.headers, ctx.deps.sheet_name,
-        deltas, [{"purpose": purpose, "sql": sql}],
+        deltas, [{"purpose": purpose, "sql": sql}], ctx.deps.attachments,
     )
     ctx.deps.executed_sql.extend(records)
     return out
@@ -335,7 +344,7 @@ async def write_sql(ctx: RunContext[SheetDeps], purpose: str, sql: str) -> str:
             count = await asyncio.to_thread(
                 count_write_sql,
                 ctx.deps.base_file_url, ctx.deps.headers, ctx.deps.sheet_name,
-                deltas, statement,
+                deltas, statement, ctx.deps.attachments,
             )
         except Exception as e:                      # a bad statement must not kill the run
             return f"FAILED: {e}"
@@ -472,6 +481,7 @@ async def stream(
     headers: list[str],
     sheet_name: str,
     db: AsyncSession,
+    attachments: Optional[list[dict]] = None,
 ):
     """Run a goal, yielding progress as OUR OWN events, then the final turn.
 
@@ -487,7 +497,7 @@ async def stream(
 
     deps = SheetDeps(
         sheet_id=sheet_id, base_file_url=base_file_url, headers=headers,
-        sheet_name=sheet_name, db=db,
+        sheet_name=sheet_name, db=db, attachments=list(attachments or []),
     )
 
     # Readable labels: the user sees what it is DOING, not a tool name.
@@ -536,11 +546,12 @@ async def start(
     headers: list[str],
     sheet_name: str,
     db: AsyncSession,
+    attachments: Optional[list[dict]] = None,
 ) -> AgentTurn:
     """Begin a goal. Returns either a reply or a set of writes awaiting approval."""
     deps = SheetDeps(
         sheet_id=sheet_id, base_file_url=base_file_url, headers=headers,
-        sheet_name=sheet_name, db=db,
+        sheet_name=sheet_name, db=db, attachments=list(attachments or []),
     )
     result = await agent.run(
         goal,
@@ -562,6 +573,7 @@ async def resume(
     sheet_name: str,
     db: AsyncSession,
     counted: Optional[dict[str, tuple[str, str, int]]] = None,
+    attachments: Optional[list[dict]] = None,
 ) -> AgentTurn:
     """Continue after the user decided. `approvals` maps approval_id -> keep/skip.
 
@@ -571,6 +583,7 @@ async def resume(
     deps = SheetDeps(
         sheet_id=sheet_id, base_file_url=base_file_url, headers=headers,
         sheet_name=sheet_name, db=db, counted=dict(counted or {}),
+        attachments=list(attachments or []),
     )
     results = DeferredToolResults()
     for call_id, approved in approvals.items():
