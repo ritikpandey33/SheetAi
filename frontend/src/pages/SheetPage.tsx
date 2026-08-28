@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
 import { useParams } from 'react-router-dom';
 import { SpreadsheetShell } from '../components/spreadsheet/SpreadsheetShell';
+import { ExportButton } from '../components/spreadsheet/ExportButton';
 import { ChatPanel } from '../components/chat/ChatPanel';
 import { useProjectStore } from '../stores/projectStore';
 import { executeActions } from '../services/commandExecutor';
@@ -284,6 +285,13 @@ export const SheetPage = () => {
           </span>
         </div>
         <div className="flex items-center gap-3">
+          {sheetId && sheetData && (
+            <ExportButton
+              sheetId={sheetId}
+              sheetName={sheetName}
+              onBeforeExport={flushPendingSaves}
+            />
+          )}
           {editNotice && (
             <button
               onClick={() => setEditNotice(null)}

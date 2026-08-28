@@ -1,8 +1,9 @@
 import asyncio
 import logging
+import os
 import json
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi.responses import StreamingResponse, FileResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -12,6 +13,7 @@ from app.db.session import get_db
 from app.db.models import Sheet, User, Project
 from app.db.delta_log import get_deltas, append_deltas, revert_last_batch
 from app.files.base_reader import read_window
+from app.files.export import export_sheet, safe_filename, FORMATS, ExportError
 from app.ai.projection import get_base_projection
 from app.ai.sheet_writes import compute_write, WriteError
 from app.ai import agent as sheet_agent
@@ -281,4 +283,53 @@ async def sheet_agent_stream(
         # Without this a proxy will buffer the whole response and the streaming
         # is silently undone.
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _discard(path: str) -> None:
+    """Best-effort cleanup of an exported temp file. A failure here must not
+    surface to the user — they already have their download."""
+    try:
+        os.remove(path)
+    except OSError:
+        logger.warning("could not remove export temp file %s", path)
+
+
+# ── Export ───────────────────────────────────────────────────────────────────
+
+@router.get("/{sheet_id}/export")
+async def sheet_export(
+    sheet_id: UUID,
+    background: BackgroundTasks,
+    format: str = "xlsx",
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Download the sheet's CURRENT state as .xlsx or .csv.
+
+    The other half of "clean my messy file": a cleaning tool that cannot hand
+    the data back is one users cannot commit to. Values are exported exactly as
+    stored, so an identifier like "007" leaves as "007" rather than as 7.
+    """
+    sheet = await _base_sheet_or_404(sheet_id, current_user, db)
+    deltas = await get_deltas(db, sheet.id)
+    try:
+        # Building the file is CPU-bound and multi-second on a large sheet;
+        # holding the event loop would stall every other request on this worker.
+        path = await asyncio.to_thread(
+            export_sheet, sheet.base_file_url, deltas, format
+        )
+    except ExportError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except FileNotFoundError:
+        raise HTTPException(status_code=410, detail="Base file is no longer available")
+
+    spec = FORMATS[format.lower()]
+    # Deleted after the response is sent, not before — the file is still being
+    # streamed when this handler returns.
+    background.add_task(_discard, path)
+    return FileResponse(
+        path,
+        media_type=spec["media"],
+        filename=safe_filename(sheet.name or "sheet", spec["ext"]),
     )
