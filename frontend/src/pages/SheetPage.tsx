@@ -3,6 +3,7 @@ import { useParams } from 'react-router-dom';
 import { SpreadsheetShell } from '../components/spreadsheet/SpreadsheetShell';
 import { ExportButton } from '../components/spreadsheet/ExportButton';
 import { ChatPanel } from '../components/chat/ChatPanel';
+import { useChatLayout, ChatResizeHandle, ChatReopenButton } from '../components/chat/ChatDock';
 import { useProjectStore } from '../stores/projectStore';
 import { executeActions } from '../services/commandExecutor';
 import type { ActionItem, ExecutionResult } from '../services/commandExecutor';
@@ -57,6 +58,9 @@ export const SheetPage = () => {
   // so staying silent would be a phantom save.
   const [editNotice, setEditNotice] = useState<string | null>(null);
 
+  // Width / fullscreen / hidden for the chat panel, persisted across sessions.
+  const chat = useChatLayout();
+
   const univerInstanceRef = useRef<Univer | null>(null);
   const sheetIdRef = useRef<string | null>(null);
   // Set only for storage_mode="base_file" sheets; drives the windowed renderer.
@@ -87,6 +91,21 @@ export const SheetPage = () => {
     window.addEventListener('beforeunload', handler);
     return () => window.removeEventListener('beforeunload', handler);
   }, []);
+
+  // Ctrl+/ toggles the panel, Esc leaves fullscreen. Both are for the same
+  // moment: the answer is read, and the grid is what you now want to look at.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === '/') {
+        e.preventDefault();
+        chat.setMode(chat.mode === 'hidden' ? 'normal' : 'hidden');
+      } else if (e.key === 'Escape' && chat.mode === 'full') {
+        chat.setMode('normal');
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [chat.mode, chat.setMode]);
 
   // Dispose the mutation listener + timers on unmount
   useEffect(() => {
@@ -308,9 +327,11 @@ export const SheetPage = () => {
       </div>
 
       {/* Main content area: spreadsheet + chat panel */}
-      <div className="flex flex-1 min-h-0 w-full">
-        {/* Spreadsheet area */}
-        <div className="flex flex-1 min-h-0 min-w-0">
+      <div className="relative flex flex-1 min-h-0 w-full">
+        {/* Spreadsheet area. Hidden rather than unmounted in fullscreen: Univer
+            is expensive to build and would lose scroll position and the loaded
+            window on every toggle. */}
+        <div className={`flex flex-1 min-h-0 min-w-0 ${chat.mode === 'full' ? 'hidden' : ''}`}>
           {error ? (
             <div className="flex flex-1 items-center justify-center text-red-500 text-sm">
               {error}
@@ -330,16 +351,38 @@ export const SheetPage = () => {
           )}
         </div>
 
-        {/* AI Chat Panel */}
+        {/* AI Chat Panel. Kept MOUNTED when hidden — unmounting would drop an
+            in-flight agent run, the draft in the composer and the scroll
+            position, so "hide" is a layout state, not a teardown. */}
         {sheetId && sheetData && (
-          <ChatPanel
-            sheetId={sheetId}
-            getSheetContext={handleGetSheetContext}
-            onBeforeSend={flushPendingSaves}
-            onActionsReceived={handleActionsReceived}
-            onDataChanged={handleBaseDataChanged}
-            onFormatRules={handleFormatRules}
-          />
+          <>
+            {chat.mode === 'normal' && (
+              <ChatResizeHandle width={chat.width} onWidth={chat.setWidth} />
+            )}
+            <div
+              className={
+                chat.mode === 'hidden'
+                  ? 'hidden'
+                  : chat.mode === 'full'
+                  ? 'flex-1 min-w-0 min-h-0'
+                  : 'shrink-0 min-h-0'
+              }
+              style={chat.mode === 'normal' ? { width: chat.width } : undefined}
+            >
+              <ChatPanel
+                sheetId={sheetId}
+                getSheetContext={handleGetSheetContext}
+                onBeforeSend={flushPendingSaves}
+                onActionsReceived={handleActionsReceived}
+                onDataChanged={handleBaseDataChanged}
+                onFormatRules={handleFormatRules}
+                isFullscreen={chat.mode === 'full'}
+                onToggleFullscreen={chat.toggleFullscreen}
+                onHide={chat.hide}
+              />
+            </div>
+            {chat.mode === 'hidden' && <ChatReopenButton onClick={chat.show} />}
+          </>
         )}
       </div>
     </div>

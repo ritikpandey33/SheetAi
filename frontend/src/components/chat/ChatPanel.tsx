@@ -111,6 +111,11 @@ interface ChatPanelProps {
   onDataChanged?: () => void;
   /** New formatting rules from a turn — applied without refetching the sheet. */
   onFormatRules?: (rules: any[]) => void;
+  /** Layout controls. Owned by the page (see ChatDock) — the panel only
+   *  renders the buttons, so dragging the divider never touches the thread. */
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
+  onHide?: () => void;
 }
 
 const ACCEPTED_TYPES = '.pdf,.png,.jpg,.jpeg,.webp';
@@ -135,6 +140,9 @@ export const ChatPanel = ({
   onActionsReceived,
   onDataChanged,
   onFormatRules,
+  isFullscreen = false,
+  onToggleFullscreen,
+  onHide,
 }: ChatPanelProps) => {
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [input, setInput] = useState('');
@@ -161,6 +169,7 @@ export const ChatPanel = ({
   const sessionIdRef = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   // ── Per-session document context persistence ──────────────────────────────
@@ -671,12 +680,29 @@ export const ChatPanel = ({
     }
   };
 
+  // Grow the composer to fit what's been typed, up to a cap.
+  //
+  // A one-line box for "clean the Vendor column, fold the spelling variants,
+  // and drop rows with no invoice number" hides most of the sentence behind a
+  // 20px scroll — which makes people write shorter, vaguer instructions, and
+  // vague instructions are what the agent handles worst.
+  //
+  // Height is reset to auto before measuring: scrollHeight only ever grows
+  // against a fixed height, so without the reset the box can never shrink back
+  // down after text is deleted.
+  useEffect(() => {
+    const el = composerRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 168)}px`;
+  }, [input]);
+
   // ── Render ────────────────────────────────────────────────────────────────
   return (
-    <div className="w-[272px] min-w-[272px] h-full flex flex-col border-l border-border bg-white">
+    <div className="w-full h-full min-w-0 flex flex-col border-l border-border bg-white">
       {/* Header */}
       <div className="h-12 flex items-center pl-4 pr-2.5 border-b border-border shrink-0 gap-1.5">
-        <span className="flex-1 text-[13px] font-medium text-text-primary">AI Assistant</span>
+        <span className="flex-1 text-[13px] font-medium text-text-primary truncate">AI Assistant</span>
         <button
           className="text-[14px] text-text-muted hover:text-text-primary px-1.5 py-1 rounded-md transition-colors"
           onClick={() => setShowHistory((v) => !v)}
@@ -685,6 +711,42 @@ export const ChatPanel = ({
         >
           {showHistory ? '←' : '🕐'}
         </button>
+        {onToggleFullscreen && (
+          <button
+            className="text-text-muted hover:text-text-primary px-1 py-1 rounded-md transition-colors"
+            onClick={onToggleFullscreen}
+            title={isFullscreen ? 'Exit fullscreen (Esc)' : 'Fullscreen — for reading long answers'}
+            type="button"
+            aria-pressed={isFullscreen}
+          >
+            {isFullscreen ? (
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <polyline points="4 14 10 14 10 20" />
+                <polyline points="20 10 14 10 14 4" />
+              </svg>
+            ) : (
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <polyline points="15 3 21 3 21 9" />
+                <polyline points="9 21 3 21 3 15" />
+                <line x1="21" y1="3" x2="14" y2="10" />
+                <line x1="3" y1="21" x2="10" y2="14" />
+              </svg>
+            )}
+          </button>
+        )}
+        {onHide && (
+          <button
+            className="text-text-muted hover:text-text-primary px-1 py-1 rounded-md transition-colors"
+            onClick={onHide}
+            title="Hide panel (Ctrl+/) — the conversation is kept"
+            type="button"
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="13 17 18 12 13 7" />
+              <polyline points="6 17 11 12 6 7" />
+            </svg>
+          </button>
+        )}
         <button
           className="text-[11px] font-medium bg-text-primary text-white px-2.5 py-1 rounded-md"
           onClick={clearSession}
@@ -707,7 +769,14 @@ export const ChatPanel = ({
       ) : (
         <>
           {/* Messages */}
-          <div className="flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-3">
+          {/* Capped to a reading width once the panel is wide. Text running
+              the full span of a 1400px window is measurably harder to read,
+              and answers here are often several paragraphs. */}
+          <div
+            className={`flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-3 w-full ${
+              isFullscreen ? 'max-w-[820px] mx-auto' : ''
+            }`}
+          >
             {hasEarlier && (
               <button
                 className="w-full py-1 text-[11px] text-text-muted hover:text-text-primary transition-colors"
@@ -951,110 +1020,132 @@ export const ChatPanel = ({
           </div>
 
           {/* Composer */}
-          <div className="border-t border-border p-2 shrink-0" onPaste={handlePaste}>
-            {/* Document context badge (scoped to this conversation) */}
-            {docContext && attachedFiles.length === 0 && (
-              <div className="flex items-center gap-1 bg-[#EEF4FF] border border-[#C7D9FF] rounded-md px-1.5 py-[3px] mb-1.5">
-                <span className="text-[10px]">📄</span>
-                <span className="flex-1 text-[10px] text-[#3B63CC] truncate" title={docContext.filename}>
-                  Context: {docContext.filename}
-                </span>
-                <button
-                  className="text-[#3B63CC] text-[13px] leading-none opacity-70 hover:opacity-100"
-                  onClick={() => {
-                    setDocContext(null);
-                    saveDocCtx(sessionIdRef.current, null);
-                  }}
-                  title="Clear document context"
-                  type="button"
-                >
-                  ×
-                </button>
-              </div>
-            )}
-
-            {/* Attached file pills */}
-            {attachedFiles.length > 0 && (
-              <div className="flex flex-wrap gap-1 mb-1.5">
-                {attachedFiles.map((file, idx) => (
-                  <div
-                    key={idx}
-                    className="flex items-center gap-1 bg-[#F0EDE6] border border-border-input rounded-md px-1.5 py-0.5 max-w-[160px]"
+          <div className="border-t border-border shrink-0" onPaste={handlePaste}>
+            <div className={`p-2 w-full ${isFullscreen ? 'max-w-[820px] mx-auto' : ''}`}>
+              {/* Document context badge (scoped to this conversation) */}
+              {docContext && attachedFiles.length === 0 && (
+                <div className="flex items-center gap-1 bg-[#EEF4FF] border border-[#C7D9FF] rounded-md px-1.5 py-[3px] mb-1.5">
+                  <span className="text-[10px]">📄</span>
+                  <span className="flex-1 text-[10px] text-[#3B63CC] truncate" title={docContext.filename}>
+                    Context: {docContext.filename}
+                  </span>
+                  <button
+                    className="text-[#3B63CC] text-[13px] leading-none opacity-70 hover:opacity-100"
+                    onClick={() => {
+                      setDocContext(null);
+                      saveDocCtx(sessionIdRef.current, null);
+                    }}
+                    title="Clear document context"
+                    type="button"
                   >
-                    <span className="text-[10px]">📄</span>
-                    <span className="text-[10px] text-text-primary truncate" title={file.name}>
-                      {file.name}
-                    </span>
-                    <button
-                      className="text-text-muted text-[13px] leading-none"
-                      onClick={() => removeFile(idx)}
-                      title="Remove file"
-                      type="button"
-                    >
-                      ×
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
+                    ×
+                  </button>
+                </div>
+              )}
 
-            <div className="flex items-center gap-1.5 bg-primary border border-border rounded-lg pl-1.5 pr-1 py-1">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept={ACCEPTED_TYPES}
-                multiple
-                className="hidden"
-                onChange={handleFileSelect}
-              />
-              {/* Goal mode. Off by default: a plain question must never pay an
-                  agent's latency, so this is opt-in per message. */}
-              <button
-                className={`h-6 px-1.5 flex items-center justify-center rounded text-[10px] font-semibold uppercase tracking-wide shrink-0 transition-colors ${
-                  agentMode
-                    ? 'bg-amber-600 text-white'
-                    : 'text-text-muted hover:text-text-primary border border-border'
-                }`}
-                onClick={() => setAgentMode((v) => !v)}
-                title={
-                  agentMode
-                    ? 'Goal mode ON — plans several steps and asks before writing. Click to turn off.'
-                    : 'Goal mode — for open-ended jobs like "clean this sheet". Slower; asks before it writes.'
-                }
-                type="button"
-                aria-pressed={agentMode}
-              >
-                Goal
-              </button>
-              <button
-                className="w-6 h-6 flex items-center justify-center text-text-muted hover:text-text-primary shrink-0 transition-colors"
-                onClick={() => fileInputRef.current?.click()}
-                title={`Attach files (PDF, PNG, JPG) — max ${MAX_FILES}`}
-                type="button"
-              >
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-                </svg>
-              </button>
-              <textarea
-                value={input}
-                onChange={(e) => setInput(e.target.value)}
-                onKeyDown={handleKeyDown}
-                placeholder={agentMode ? "Describe the job — e.g. clean this sheet…" : "Ask AI or attach a document…"}
-                rows={1}
-                className="flex-1 bg-transparent border-none outline-none resize-none text-[12px] leading-[20px] text-text-primary placeholder:text-text-muted max-h-[96px]"
-              />
-              <button
-                className="w-[25px] h-[25px] rounded-md bg-text-primary text-white flex items-center justify-center shrink-0 disabled:opacity-30"
-                onClick={handleSend}
-                disabled={isRunning || (!input.trim() && attachedFiles.length === 0)}
-                type="button"
-              >
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <line x1="22" y1="2" x2="11" y2="13" />
-                  <polygon points="22 2 15 22 11 13 2 9 22 2" />
-                </svg>
-              </button>
+              {/* Attached file pills */}
+              {attachedFiles.length > 0 && (
+                <div className="flex flex-wrap gap-1 mb-1.5">
+                  {attachedFiles.map((file, idx) => (
+                    <div
+                      key={idx}
+                      className="flex items-center gap-1 bg-[#F0EDE6] border border-border-input rounded-md px-1.5 py-0.5 max-w-[160px]"
+                    >
+                      <span className="text-[10px]">📄</span>
+                      <span className="text-[10px] text-text-primary truncate" title={file.name}>
+                        {file.name}
+                      </span>
+                      <button
+                        className="text-text-muted text-[13px] leading-none"
+                        onClick={() => removeFile(idx)}
+                        title="Remove file"
+                        type="button"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Composer. Two rows, not one: the text field owns the full
+                  width and the controls sit under it, so a long instruction is
+                  readable while being written instead of scrolling inside a
+                  20px slot squeezed between four buttons. */}
+              <div className="flex flex-col gap-1 bg-primary border border-border rounded-lg px-2 pt-1.5 pb-1 focus-within:border-text-muted transition-colors">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept={ACCEPTED_TYPES}
+                  multiple
+                  className="hidden"
+                  onChange={handleFileSelect}
+                />
+
+                <textarea
+                  ref={composerRef}
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  onKeyDown={handleKeyDown}
+                  placeholder={agentMode ? 'Describe the job — e.g. clean this sheet…' : 'Ask AI or attach a document…'}
+                  rows={1}
+                  className="w-full bg-transparent border-none outline-none resize-none text-[12px] leading-[20px] text-text-primary placeholder:text-text-muted overflow-y-auto"
+                />
+
+                <div className="flex items-center gap-1">
+                  {/* Goal mode. Off by default: a plain question must never pay
+                      an agent's latency, so this is opt-in per message. */}
+                  <button
+                    className={`h-6 px-1.5 flex items-center justify-center rounded text-[10px] font-semibold uppercase tracking-wide shrink-0 transition-colors ${
+                      agentMode
+                        ? 'bg-amber-600 text-white'
+                        : 'text-text-muted hover:text-text-primary border border-border'
+                    }`}
+                    onClick={() => setAgentMode((v) => !v)}
+                    title={
+                      agentMode
+                        ? 'Goal mode ON — plans several steps and asks before writing. Click to turn off.'
+                        : 'Goal mode — for open-ended jobs like "clean this sheet". Slower; asks before it writes.'
+                    }
+                    type="button"
+                    aria-pressed={agentMode}
+                  >
+                    Goal
+                  </button>
+                  <button
+                    className="w-6 h-6 flex items-center justify-center text-text-muted hover:text-text-primary shrink-0 transition-colors"
+                    onClick={() => fileInputRef.current?.click()}
+                    title={`Attach files (PDF, PNG, JPG) — max ${MAX_FILES}`}
+                    type="button"
+                  >
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+                    </svg>
+                  </button>
+
+                  <span className="flex-1" />
+
+                  {/* Only shown once there is a reason to know it — an empty
+                      composer doesn't need a keyboard lesson. */}
+                  {input.trim() && (
+                    <span className="text-[10px] text-text-muted select-none pr-0.5">
+                      ⏎ send · ⇧⏎ newline
+                    </span>
+                  )}
+                  <button
+                    className="w-[25px] h-[25px] rounded-md bg-text-primary text-white flex items-center justify-center shrink-0 disabled:opacity-30"
+                    onClick={handleSend}
+                    disabled={isRunning || (!input.trim() && attachedFiles.length === 0)}
+                    type="button"
+                    title="Send"
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <line x1="22" y1="2" x2="11" y2="13" />
+                      <polygon points="22 2 15 22 11 13 2 9 22 2" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </>

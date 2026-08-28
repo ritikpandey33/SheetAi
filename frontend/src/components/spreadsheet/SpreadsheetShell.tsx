@@ -207,6 +207,34 @@ export const SpreadsheetShell = ({ sheetData, onUniverReady }: SpreadsheetShellP
     }
   }, [sheetData]);
 
+  // ── Effect 3: reflow when the CONTAINER resizes, not just the window ──
+  //
+  // Univer's canvas listens for window resize. Dragging the chat divider (or
+  // toggling fullscreen) changes this container's width without any window
+  // event, so the canvas keeps its old width and the grid is left clipped with
+  // a dead strip beside it.
+  //
+  // A synthetic resize event is what Univer already knows how to handle, so it
+  // beats reaching into the render engine's internals. Coalesced through rAF:
+  // a drag fires the observer on every frame otherwise.
+  useEffect(() => {
+    const el = document.getElementById(CONTAINER_ID);
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let queued = 0;
+    const observer = new ResizeObserver(() => {
+      if (queued) return;
+      queued = requestAnimationFrame(() => {
+        queued = 0;
+        window.dispatchEvent(new Event('resize'));
+      });
+    });
+    observer.observe(el);
+    return () => {
+      if (queued) cancelAnimationFrame(queued);
+      observer.disconnect();
+    };
+  }, []);
+
   return (
     <div
       id={CONTAINER_ID}
