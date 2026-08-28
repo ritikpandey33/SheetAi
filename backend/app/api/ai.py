@@ -591,7 +591,27 @@ async def ai_chat(
     if formats:
         rules = list(sheet.format_rules or [])
         for a in formats:
-            rules.append({"action": a["name"], "params": a.get("params", {})})
+            new = {"action": a["name"], "params": a.get("params", {})}
+            # A new rule REPLACES the one it supersedes rather than stacking on
+            # top. "make that green instead" is one rule with a new colour, not
+            # a second rule painted over the first — otherwise every restyle
+            # leaves a dead rule that still runs on every band paint, and after
+            # five colour changes the grid repaints itself five times.
+            #
+            # Same target = same action on the same subject: a highlight is
+            # identified by its column+operator+value, a range format by its
+            # range, and freeze/merge by being themselves.
+            def target(r: dict) -> tuple:
+                p = r.get("params") or {}
+                if r["action"] == "highlight_rows_where":
+                    return (r["action"], str(p.get("column")),
+                            str(p.get("operator")), str(p.get("value")))
+                if r["action"] in ("format_cells", "merge_cells"):
+                    return (r["action"], str(p.get("range")))
+                return (r["action"],)
+
+            rules = [r for r in rules if target(r) != target(new)]
+            rules.append(new)
             write_outcomes.append({
                 "name": a["name"], "params": a.get("params", {}),
                 "result": {"success": True, "detail": "formatting applied"},

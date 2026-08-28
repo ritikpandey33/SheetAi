@@ -244,3 +244,30 @@ def test_format_application_is_muted_and_uses_the_painted_rows():
     assert "this.mute(" in body, "applyFormats must run muted"
     assert "getValue()" not in body, "must use the painted rows, not read back"
     assert re.search(r"private applyFormats\(startRow: number, rows: SheetRow\[\]\)", src)
+
+
+def test_a_restyle_replaces_its_rule_rather_than_stacking():
+    """Observed live: "highlight Qty > 10 yellow" then "make it green" stored
+    TWO rules. Both then ran on every painted band — the dead yellow one first,
+    the green one over it. Five colour changes would mean five repaints per
+    band, and the stored rules would no longer describe the sheet."""
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parents[1]
+           / "app" / "api" / "ai.py").read_text(encoding="utf-8")
+    block = src[src.index("if formats:"):]
+    block = block[:block.index("sheet.format_rules = rules")]
+    assert "def target(" in block, "a rule must be identified by what it targets"
+    assert "!= target(new)" in block, "the superseded rule must be dropped"
+
+
+def test_styling_reapplies_the_type_tag():
+    """setBackgroundColor replaces the cell style and takes `t` with it, so a
+    highlighted row right-aligns while its neighbours do not — and per the
+    type-tag scar an untagged cell also breaks the sort comparator. Verified
+    visually: every highlighted row was right-aligned, every other row was not.
+    """
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parents[2]
+           / "frontend" / "src" / "services" / "windowedSheet.ts").read_text(encoding="utf-8")
+    assert "private retag(" in src
+    assert "this.retag(" in src, "the highlight path must put the tag back"

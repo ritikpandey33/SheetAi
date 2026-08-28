@@ -638,9 +638,16 @@ export class WindowedSheetController {
           });
           // One rectangle per contiguous run, not one per cell: a 500-row
           // highlight is a handful of commands instead of thousands.
+          //
+          // setBackgroundColor replaces the cell's STYLE, which discards the
+          // `t` type tag written moments earlier — highlighted rows then
+          // right-align while their neighbours do not, and per the type-tag
+          // scar an untagged cell also breaks Univer's sort comparator. So the
+          // tag is re-applied to the same run straight after.
           for (const run of groupContiguous(hits)) {
-            (sheet.getRange(run.start, 0, run.count, this.colCount) as any)
-              ?.setBackgroundColor?.(color || '#FFEB3B');
+            const rng: any = sheet.getRange(run.start, 0, run.count, this.colCount);
+            rng?.setBackgroundColor?.(color || '#FFEB3B');
+            this.retag(run.start, run.count, rows, startRow);
           }
         } else if (rule.action === 'format_cells') {
           const r = parseRange(String(rule.params?.range ?? ''));
@@ -661,6 +668,31 @@ export class WindowedSheetController {
       } catch { /* one bad rule must not stop the rest, or the paint */ }
     }
     });
+  }
+
+  /**
+   * Re-write the type tags for a run of rows after a style change.
+   *
+   * Styling a range in Univer replaces the cell object's style and takes the
+   * `t` tag with it. Every value here is text (the base file is all-VARCHAR),
+   * so an untagged cell gets re-inferred as a number: it right-aligns, and the
+   * sort comparator stops treating it as a string. Cheap to put back — we
+   * already hold the values.
+   */
+  private retag(runStart: number, runCount: number, rows: SheetRow[], bandStart: number) {
+    const values = [];
+    for (let i = 0; i < runCount; i++) {
+      const row = rows[runStart - bandStart + i] ?? [];
+      const out: any[] = new Array(this.colCount).fill(null).map(() => ({ v: '', t: 1 }));
+      row.forEach((v, c) => {
+        if (c < this.colCount) {
+          const val = v === null ? '' : v;
+          out[c] = { v: val, t: cellTag(val) };
+        }
+      });
+      values.push(out);
+    }
+    this.sheet()?.getRange(runStart, 0, runCount, this.colCount)?.setValues(values as any);
   }
 
   /** True if edits are queued or in flight — used to warn before navigating away. */
