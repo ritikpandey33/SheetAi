@@ -436,7 +436,10 @@ async def ai_chat(
                                     f"nothing was changed."
                                 )
                                 continue
-                            summary = f"{purpose} — {count:,} row(s) affected"
+                            # "matched" — SQL counts rows TOUCHED, not rows
+                            # whose value differs. Saying "affected" reads as
+                            # "changed" and overstates every normalisation.
+                            summary = f"{purpose} — {count:,} row(s) matched"
                             # The delta stores the STATEMENT, not the rows it
                             # touched: a whole-column update is a few bytes
                             # instead of 100k values, and it replays exactly.

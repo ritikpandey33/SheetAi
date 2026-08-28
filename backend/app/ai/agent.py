@@ -362,7 +362,11 @@ async def write_sql(ctx: RunContext[SheetDeps], purpose: str, sql: str) -> str:
     batch_id = await append_deltas(ctx.deps.db, ctx.deps.sheet_id, [{
         "op": "sql",
         "payload": {"sql": statement},
-        "summary": f"{purpose} — {count:,} row(s) affected",
+        # "matched", not "affected": SQL counts the rows the statement
+        # TOUCHED, which is not the same as the rows whose value changed.
+        # A normalisation over an already-clean column reports thousands of
+        # rows and alters none — and every reader hears "changed".
+        "summary": f"{purpose} — {count:,} row(s) matched",
     }])
     await ctx.deps.db.commit()
 
@@ -376,7 +380,7 @@ async def write_sql(ctx: RunContext[SheetDeps], purpose: str, sql: str) -> str:
         "row_count": None if ddl else count,
     })
     return ("Committed: " + purpose +
-            (" — schema changed." if ddl else f" — {count:,} row(s) affected."))
+            (" — schema changed." if ddl else f" — {count:,} row(s) matched."))
 
 
 # ── Running it ───────────────────────────────────────────────────────────────
