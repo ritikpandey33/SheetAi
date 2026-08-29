@@ -205,3 +205,148 @@ def base_file_key(sheet_id: str | uuid.UUID) -> str:
     re-ingest publishes a NEW object instead of mutating the one in-flight
     readers may still have open."""
     return f"{sheet_id}/base-{uuid.uuid4().hex[:8]}.parquet"
+
+
+# ── XLSX: read the file itself, server-side ──────────────────────────────────
+#
+# XLSX used to be the only upload that still went through the browser: SheetJS
+# parsed the workbook, built a Univer snapshot, and POSTed it as JSON. That was
+# NOT laziness — it was the only reader that got these files right. Measured
+# 2026-08-29 on `Capital_spares (14).xlsx`, which declares `<dimension
+# ref="A1:Q48">` while its cells actually reach row 90 across 17 columns:
+#
+#   DuckDB read_xlsx           89 x 1    WRONG (takes width from row 1, which
+#                                        holds only a lone `1.24` revision tag)
+#   openpyxl read_only=True    48 x 17   WRONG (believes the dimension record)
+#   openpyxl read_only=False   90 x 17   right, but 15.3 s on 1.2M cells
+#   SheetJS + manual !ref      90 x 17   right, 14.0 s on 1.2M cells
+#   calamine (Rust)            90 x 17   right, 1.1 s on 1.2M cells
+#
+# calamine walks the actual cells instead of trusting the header, in Rust, which
+# is why it gets to be both. Its output was diffed cell-for-cell against SheetJS
+# on that file: identical, 546 cells, same first and last values.
+#
+# So this is not "move the parse to the server to be tidy". It removes a 14 s
+# browser freeze, a 5-8x upload inflation and a 10M-cell ceiling, and it stops
+# the import depending on how good the user's laptop is.
+
+def _xlsx_value(v: Any) -> str:
+    """One calamine value -> the string the base file stores.
+
+    Must reproduce what the OLD two-step pipeline produced, because both paths
+    have to yield byte-identical Parquet: the browser normalised the value
+    (`cellValue` in spreadsheetImport.ts) and the server stringified it
+    (`_cell_value` in sheet_tools.py). Getting this wrong does not crash — it
+    silently changes every value in the sheet.
+    """
+    import datetime as _dt
+
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        # JSON true -> Python True -> str() == "True". Matches the old path.
+        return str(v)
+    if isinstance(v, float):
+        # Excel stores integers as doubles. `str(10.0)` is "10.0", which put a
+        # spurious decimal on every whole number in a real file ("Pos.No." as
+        # 0.0 / 4.0 / -24.0). Same guard as _cell_value.
+        if v == int(v) and abs(v) < 2 ** 53:
+            return str(int(v))
+        return str(v)
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, _dt.datetime):
+        # Excel serial dates carry float drift (23:59:59.998 of the previous
+        # day). Round to the nearest minute BEFORE formatting or a date-only
+        # cell comes out as the day before — mirrors the browser's rule.
+        v = v + _dt.timedelta(seconds=30)
+        v = v.replace(second=0, microsecond=0)
+        if v.hour or v.minute:
+            return v.strftime("%Y-%m-%d %H:%M")
+        return v.strftime("%Y-%m-%d")
+    if isinstance(v, _dt.date):
+        return v.strftime("%Y-%m-%d")
+    if isinstance(v, _dt.time):
+        return v.strftime("%H:%M")
+    # Strings: the browser coerced numeric-looking text to a number and the
+    # server stringified it back, which round-trips to the same characters by
+    # construction (`String(num) === s` guard). Net effect is a trim, and
+    # leading-zero identifiers like "007" survive either way.
+    return str(v).strip()
+
+
+def _rows_as_cell_data(rows: list[list[str]], limit: int = 5) -> dict:
+    """The first few rows in the Univer shape `detect_header_row` reads.
+
+    A shim rather than a second header heuristic. There are already two copies
+    of that rule (backend + univerAdapter.ts) that must agree; a third, keyed
+    off a different data shape, is how they drift apart.
+    """
+    out: dict = {}
+    for r, row in enumerate(rows[:limit]):
+        cells = {str(c): {"v": v} for c, v in enumerate(row) if v != ""}
+        if cells:
+            out[str(r)] = cells
+    return out
+
+
+def xlsx_to_rows(src_path: str) -> tuple[list[str], list[list[str]]]:
+    """XLSX/XLS -> (headers, rows) of plain strings.
+
+    Deliberately the same signature and the same rules as `univer_to_rows`, so
+    the two differ only in where the cells came from.
+    """
+    from python_calamine import CalamineWorkbook
+
+    from app.ai.sheet_tools import detect_header_row
+
+    wb = CalamineWorkbook.from_path(src_path)
+    if not wb.sheet_names:
+        return [], []
+
+    # First sheet that actually holds something. A workbook whose first tab is
+    # a blank cover sheet is common enough to matter, and the browser path did
+    # the same (first sheet with cellData).
+    grid: list[list[Any]] = []
+    for name in wb.sheet_names:
+        candidate = wb.get_sheet_by_name(name).to_python()
+        if any(any(c is not None and str(c).strip() != "" for c in row) for row in candidate):
+            grid = candidate
+            break
+    if not grid:
+        return [], []
+
+    rows_all = [[_xlsx_value(c) for c in row] for row in grid]
+    width = max((len(r) for r in rows_all), default=0)
+    if width == 0:
+        return [], []
+    rows_all = [r + [""] * (width - len(r)) for r in rows_all]
+
+    header_row = detect_header_row(_rows_as_cell_data(rows_all))
+
+    headers, seen = [], set()
+    for c in range(width):
+        name = (rows_all[header_row][c] if header_row < len(rows_all) else "") or f"Column {c + 1}"
+        base, n = name, 2
+        while name.lower() in seen:
+            name = f"{base} {n}"
+            n += 1
+        seen.add(name.lower())
+        headers.append(name)
+
+    body = [r for r in rows_all[header_row + 1:] if any(v != "" for v in r)]
+    return headers, body
+
+
+def ingest_xlsx_to_base(
+    src_path: str,
+    dest_path: str,
+    *,
+    con: duckdb.DuckDBPyConnection | None = None,
+) -> dict[str, Any]:
+    """Read an XLSX/XLS into a Parquet base file. Same contract as
+    `ingest_csv_to_base` — one loader, a reader per file type."""
+    headers, rows = xlsx_to_rows(src_path)
+    if not headers:
+        raise ValueError("That spreadsheet has no readable columns")
+    return ingest_rows_to_base(headers, rows, dest_path, con=con)

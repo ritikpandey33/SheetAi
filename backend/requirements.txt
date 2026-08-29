@@ -10,6 +10,11 @@ python-dotenv
 pyjwt
 email-validator
 duckdb
+# Rust xlsx reader. Chosen over DuckDB's read_xlsx and openpyxl because it is
+# the only FAST reader that gets real-world files right: both of those trust
+# the workbook's declared <dimension>, which exporters lie about. See the
+# measurements in app/files/ingest.py.
+python-calamine
 
 # Agentic layer. PINNED EXACTLY: core is v2 and stable, but the harness is
 # explicitly 0.x and its docs say APIs may move between minor releases.

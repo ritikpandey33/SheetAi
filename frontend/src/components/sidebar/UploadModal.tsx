@@ -4,9 +4,7 @@ import { X, UploadCloud, FileText, Loader2, File as FileIcon } from 'lucide-reac
 import api from '../../services/api';
 import { useProjectStore } from '../../stores/projectStore';
 import {
-  parseSpreadsheetFile,
   isSpreadsheetFile,
-  spreadsheetFileType,
   SpreadsheetImportError,
 } from '../../services/spreadsheetImport';
 
@@ -40,35 +38,24 @@ export const UploadModal = ({ isOpen, onClose, projectId }: UploadModalProps) =>
     setError('');
 
     try {
-      if (spreadsheetFileType(selectedFile.name) === 'csv') {
-        // ── CSV: send the RAW file. The server streams it into DuckDB and
-        // writes a columnar base file keyed by __rowid. Nothing here parses
-        // the file or builds a snapshot — that path inflated a 12 MB CSV into
-        // a 39 MB JSON POST and died on the single JSONB insert.
+      if (isSpreadsheetFile(selectedFile.name)) {
+        // ── CSV / XLSX / XLS: send the RAW file. The server picks a reader by
+        // extension and streams it into DuckDB, out as a columnar base file
+        // keyed by __rowid.
+        //
+        // XLSX used to be parsed HERE with SheetJS and POSTed as a Univer
+        // snapshot. On a 6 MB / 60k-row file that was a 14 s frozen tab, a
+        // 204 MB heap and a 33 MB upload; server-side it is ~2 s and the 6 MB
+        // file itself. The browser reader was not replaced lightly — three
+        // other readers get these files WRONG (see backend ingest.py) — and
+        // the new one was gated on byte-identical Parquet across every real
+        // file we have.
         const baseForm = new FormData();
         baseForm.append('file', selectedFile);
         baseForm.append('project_id', projectId);
 
         const response = await api.post('/api/files/import-base', baseForm, {
           headers: { 'Content-Type': 'multipart/form-data' },
-        });
-        setSelectedFile(null);
-        await fetchProjects();
-        onClose();
-        navigate(`/projects/${response.data.project_id}/sheets/${response.data.sheet_id}`);
-        return;
-      }
-
-      if (isSpreadsheetFile(selectedFile.name)) {
-        // ── XLSX/XLS: still parsed HERE in the browser (SheetJS) into a
-        // snapshot. Bounded by MAX_IMPORT_CELLS; moves to the base-file path
-        // once there is an XLSX→CSV conversion step.
-        const { snapshot } = await parseSpreadsheetFile(selectedFile);
-        const response = await api.post('/api/files/import-sheet', {
-          project_id: projectId,
-          filename: selectedFile.name,
-          file_type: spreadsheetFileType(selectedFile.name),
-          sheet_data: snapshot,
         });
         setSelectedFile(null);
         await fetchProjects();

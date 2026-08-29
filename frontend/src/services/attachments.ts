@@ -1,9 +1,5 @@
 import api from './api';
-import {
-  isSpreadsheetFile,
-  parseSpreadsheetFile,
-  spreadsheetFileType,
-} from './spreadsheetImport';
+import { isSpreadsheetFile } from './spreadsheetImport';
 
 export interface Attachment {
   id: string;
@@ -28,20 +24,13 @@ export const attachFile = async (sheetId: string, file: File): Promise<Attachmen
   if (!isSpreadsheetFile(file.name)) {
     throw new Error('Attach a .csv, .xlsx or .xls file');
   }
-
-  if (spreadsheetFileType(file.name) === 'csv') {
-    const form = new FormData();
-    form.append('file', file);
-    const res = await api.post(`/api/sheets/${sheetId}/attachments`, form, {
-      headers: { 'Content-Type': 'multipart/form-data' },
-    });
-    return res.data;
-  }
-
-  const { snapshot } = await parseSpreadsheetFile(file);
-  const res = await api.post(`/api/sheets/${sheetId}/attachments/import`, {
-    filename: file.name,
-    sheet_data: snapshot,
+  // Raw file, one road for every type — the server picks the reader. Nothing
+  // is parsed in the browser: sending a 6 MB workbook as JSON cost 14 s and a
+  // 33 MB body, and the file itself is smaller than the JSON describing it.
+  const form = new FormData();
+  form.append('file', file);
+  const res = await api.post(`/api/sheets/${sheetId}/attachments`, form, {
+    headers: { 'Content-Type': 'multipart/form-data' },
   });
   return res.data;
 };

@@ -14,7 +14,7 @@ from app.db.models import User, Project, File, Sheet
 
 from app.files.parsers import parse_pdf_to_markdown, parse_file_bytes_to_markdown
 from app.files.sheet_builder import detect_tables, create_multi_sheet_snapshot
-from app.files.ingest import ingest_csv_to_base, base_file_key
+from app.files.ingest import ingest_csv_to_base, ingest_xlsx_to_base, base_file_key
 from app.files.base_sheet import base_from_univer
 from app.files.base_store import get_base_file_store
 from app.db.cleanup import purge_file
@@ -265,11 +265,16 @@ async def import_base(
     current_user: User = Depends(get_current_user),
 ):
     filename = file.filename or "upload.csv"
-    if not filename.lower().endswith(".csv"):
-        # Slice 1 is CSV-only by design; XLSX arrives via a converter step.
+    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+    # One loader, a reader per file type. XLSX used to be parsed in the browser
+    # and POSTed as JSON; calamine reads the file itself, faster and with the
+    # same output (see ingest.py for the four readers that were measured).
+    reader = {"csv": ingest_csv_to_base, "xlsx": ingest_xlsx_to_base,
+              "xls": ingest_xlsx_to_base}.get(ext)
+    if reader is None:
         raise HTTPException(
             status_code=400,
-            detail="Only .csv is supported by this importer right now.",
+            detail="Upload a .csv, .xlsx or .xls file.",
         )
 
     async with AsyncSessionLocal() as db:
@@ -284,7 +289,7 @@ async def import_base(
 
         uploads_dir = "uploads"
         os.makedirs(uploads_dir, exist_ok=True)
-        tmp_src = os.path.join(uploads_dir, f"{uuid.uuid4().hex}.csv")
+        tmp_src = os.path.join(uploads_dir, f"{uuid.uuid4().hex}.{ext}")
         tmp_parquet = os.path.join(uploads_dir, f"{uuid.uuid4().hex}.parquet")
 
         try:
@@ -295,7 +300,7 @@ async def import_base(
             # CPU-bound and multi-second on large files: keep it off the event
             # loop or it stalls every other request on this worker.
             info = await asyncio.to_thread(
-                ingest_csv_to_base, tmp_src, tmp_parquet
+                reader, os.path.abspath(tmp_src), os.path.abspath(tmp_parquet)
             )
 
             sheet_id = uuid.uuid4()

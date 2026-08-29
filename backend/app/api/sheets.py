@@ -30,7 +30,7 @@ from app.files.attachments import (
     table_name_from_filename,
 )
 from app.files.base_store import get_base_file_store
-from app.files.ingest import ingest_csv_to_base, ingest_rows_to_base, univer_to_rows
+from app.files.ingest import ingest_csv_to_base, ingest_xlsx_to_base
 from app.db.cleanup import release_base_file
 from app.ai import projection
 from app.ai.projection import get_base_projection
@@ -456,30 +456,34 @@ async def list_attachments(
 
 
 @router.post("/{sheet_id}/attachments")
-async def add_csv_attachment(
+async def add_attachment(
     sheet_id: UUID,
     file: UploadFile = FastAPIFile(...),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Attach a CSV as a second table. The raw file is streamed into DuckDB
-    server-side — the same path a CSV sheet import takes."""
+    """Attach a .csv/.xlsx/.xls as a second table.
+
+    The raw file is streamed and read server-side — the same road a sheet
+    import takes, with the reader chosen by extension.
+    """
     sheet = await _base_sheet_or_404(sheet_id, current_user, db)
     filename = file.filename or "attachment.csv"
-    if not filename.lower().endswith(".csv"):
-        # XLSX arrives through /attachments/import, already parsed by the
-        # browser — the same split the sheet upload path uses.
+    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+    reader = {"csv": ingest_csv_to_base, "xlsx": ingest_xlsx_to_base,
+              "xls": ingest_xlsx_to_base}.get(ext)
+    if reader is None:
         raise HTTPException(
-            status_code=400, detail="Send CSV here; use /attachments/import for xlsx"
+            status_code=400, detail="Attach a .csv, .xlsx or .xls file"
         )
 
-    src = os.path.join(tempfile.gettempdir(), f"attach_src_{uuid.uuid4().hex}.csv")
+    src = os.path.join(tempfile.gettempdir(), f"attach_src_{uuid.uuid4().hex}.{ext}")
     with open(src, "wb") as out:
         shutil.copyfileobj(file.file, out)
     try:
         result = await _store_attachment(
             db, sheet, current_user, filename,
-            lambda dest: ingest_csv_to_base(src, dest),
+            lambda dest: reader(os.path.abspath(src), os.path.abspath(dest)),
         )
     except HTTPException:
         raise
@@ -496,37 +500,6 @@ async def add_csv_attachment(
     # The cached projection has no such table yet. Dropping it here means the
     # very next question rebuilds WITH the attachment, instead of the model
     # being told a file it can see in the UI does not exist.
-    projection.evict(sheet.base_file_url)
-    return result
-
-
-class AttachmentImportRequest(BaseModel):
-    filename: str
-    # A Univer workbook snapshot, parsed in the browser (SheetJS), exactly like
-    # the xlsx sheet-import path.
-    sheet_data: dict
-
-
-@router.post("/{sheet_id}/attachments/import")
-async def add_parsed_attachment(
-    sheet_id: UUID,
-    body: AttachmentImportRequest,
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Attach a workbook the browser already parsed (xlsx/xls)."""
-    sheet = await _base_sheet_or_404(sheet_id, current_user, db)
-    try:
-        headers, rows = univer_to_rows(body.sheet_data)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Could not read that file: {e}")
-    if not headers:
-        raise HTTPException(status_code=400, detail="That file has no columns")
-
-    result = await _store_attachment(
-        db, sheet, current_user, body.filename or "attachment.xlsx",
-        lambda dest: ingest_rows_to_base(headers, rows, dest),
-    )
     projection.evict(sheet.base_file_url)
     return result
 
