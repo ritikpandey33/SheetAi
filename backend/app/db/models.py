@@ -183,3 +183,31 @@ class SheetAttachment(Base):
     col_schema = Column(JSONB, nullable=True)
     row_count = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Workflow(Base):
+    """A saved cleaning sequence, replayable on next month's file.
+
+    Just the SQL statements from a sheet's delta log, in order. That is the
+    whole idea and the reason it is cheap: since D22 every data change is
+    already a stored statement, so a workflow is a NAME for a slice of the log
+    rather than a new kind of thing.
+
+    Not linked to the sheet it came from by foreign key on purpose — deleting
+    the sheet you built a workflow from must not delete the workflow. The
+    source id is kept for provenance only.
+    """
+    __tablename__ = "workflows"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), index=True)
+    name = Column(String, nullable=False)
+    description = Column(String, nullable=True)
+    # [{sql, purpose, columns}, ...] in execution order.
+    steps = Column(JSONB, nullable=False)
+    # Provenance, not a relationship. May point at a deleted sheet.
+    source_sheet_id = Column(UUID(as_uuid=True), nullable=True)
+    source_sheet_name = Column(String, nullable=True)
+    run_count = Column(Integer, nullable=False, server_default=text("0"))
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)

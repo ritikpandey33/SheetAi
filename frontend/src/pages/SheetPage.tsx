@@ -6,6 +6,7 @@ import { ChatPanel } from '../components/chat/ChatPanel';
 import { useChatLayout, ChatResizeHandle, ChatReopenButton } from '../components/chat/ChatDock';
 import { AttachmentBar } from '../components/spreadsheet/AttachmentBar';
 import { ScanPanel } from '../components/spreadsheet/ScanPanel';
+import { WorkflowModal } from '../components/spreadsheet/WorkflowModal';
 import { useUiStore } from '../stores/uiStore';
 import {
   attachFile,
@@ -92,6 +93,7 @@ export const SheetPage = () => {
   // before a fix is worse than none, because the user has been told it is
   // current.
   const [scanKey, setScanKey] = useState(0);
+  const [showWorkflows, setShowWorkflows] = useState(false);
   // A finding's Fix button fills the composer. The nonce lets the same finding
   // be clicked twice.
   const [chatPrefill, setChatPrefill] = useState<
@@ -443,6 +445,21 @@ export const SheetPage = () => {
             {focusMode ? 'Exit focus' : 'Focus'}
           </button>
           {sheetId && sheetData && (
+            <button
+              onClick={() => setShowWorkflows(true)}
+              className="flex items-center gap-1.5 text-[12px] font-medium text-text-secondary hover:text-text-primary border border-border rounded-md px-2.5 py-1 hover:bg-hover"
+              title="Save what you've done here, or replay a saved sequence on this sheet"
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <polyline points="17 1 21 5 17 9" />
+                <path d="M3 11V9a4 4 0 0 1 4-4h14" />
+                <polyline points="7 23 3 19 7 15" />
+                <path d="M21 13v2a4 4 0 0 1-4 4H3" />
+              </svg>
+              Workflows
+            </button>
+          )}
+          {sheetId && sheetData && (
             <ExportButton
               sheetId={sheetId}
               sheetName={sheetName}
@@ -472,6 +489,15 @@ export const SheetPage = () => {
           onFix={(goal) =>
             setChatPrefill({ text: goal, goalMode: false, nonce: Date.now() })
           }
+        />
+      )}
+
+      {showWorkflows && sheetId && (
+        <WorkflowModal
+          sheetId={sheetId}
+          sheetName={sheetName}
+          onClose={() => setShowWorkflows(false)}
+          onApplied={handleBaseDataChanged}
         />
       )}
 

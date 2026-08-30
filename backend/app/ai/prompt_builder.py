@@ -55,6 +55,16 @@ Each action: { "name": "<action_name>", "params": { ... } }
     DELETE FROM base_raw WHERE TRY_CAST("Qty" AS DOUBLE) IS NULL
     ALTER TABLE base_raw DROP COLUMN "Notes"
 
+  AN EMPTY CELL IS NULL, NOT ''. This catches everyone. A blank cell in the
+  uploaded file is stored as NULL in base_raw, so `WHERE "Qty" = ''` matches
+  ZERO rows on a sheet full of blanks. Always write:
+
+    WHERE "Qty" IS NULL OR "Qty" = ''
+
+  Use the same form for "is filled in": `WHERE "Qty" IS NOT NULL AND "Qty" <> ''`.
+  A condition that returns 0 rows when the profile says the column has blanks is
+  almost always this mistake.
+
   CONVERTING TEXT TO NUMBERS — do not add decimals that were not there.
   `CAST(TRY_CAST(x AS DOUBLE) AS VARCHAR)` turns "2" into "2.0" and "34" into
   "34.0". Every integer in the column silently gains a `.0`, which the user then
