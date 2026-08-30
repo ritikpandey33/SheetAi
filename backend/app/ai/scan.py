@@ -447,6 +447,28 @@ def scan_sheet(con, columns: list[dict], meta: dict) -> dict:
     """
     findings: list[dict] = []
     total_rows = int(meta.get("data_rows") or 0)
+    live = [c for c in columns if c["total"] > 0]
+
+    # Structurally-empty rows FIRST, so their blanks are not then re-counted
+    # once per column. See _near_empty_rows for the case that forced this.
+    near = _near_empty_rows(con, live) if live else {}
+    if near:
+        held = ", ".join(f'{n}' for n, _ in near["held"][:3])
+        findings.append(_finding(
+            "near_empty_rows", "warning",
+            f"{near['count']} row(s) are empty apart from "
+            f"{held or 'a stray value'}",
+            near["count"],
+            detail=f"These rows fill {near['threshold']} column(s) or fewer out "
+                   f"of {len(live)}. They are almost always placeholders or "
+                   "export artefacts rather than records.",
+            examples=near["examples"],
+            fix_goal="Delete the rows that are empty except for one or two "
+                     "placeholder values.",
+        ))
+
+    blanks = _blanks_excluding(con, live, near, total_rows) if live else {}
+    remaining_rows = total_rows - near.get("count", 0)
 
     for col in columns:
         if col["total"] == 0:
@@ -458,15 +480,16 @@ def scan_sheet(con, columns: list[dict], meta: dict) -> dict:
         findings.extend(_check_dates(col, values))
         findings.extend(_check_hygiene(col, values))
 
-        # Blanks in an otherwise-populated column. Ignored below 1% - a handful
-        # of gaps in 6,000 rows is normal and reporting it is noise.
-        if col["empty"] and total_rows and col["empty"] >= 0.01 * total_rows:
+        # Blanks among the REAL rows. The junk rows are already reported once,
+        # above; counting them again here is how one problem became nine.
+        gaps = blanks.get(col["header"], col["empty"])
+        if gaps and remaining_rows and gaps >= 0.01 * remaining_rows:
             findings.append(_finding(
                 "blanks", "warning",
-                f'{col["empty"]} row(s) have no "{col["header"]}"',
-                col["empty"], column=col["header"],
-                detail=f'{col["empty"]} of {total_rows} rows '
-                       f'({col["empty"] * 100 // max(total_rows, 1)}%) are blank. '
+                f'{gaps} row(s) have no "{col["header"]}"',
+                gaps, column=col["header"],
+                detail=f'{gaps} of {remaining_rows} real rows '
+                       f'({gaps * 100 // max(remaining_rows, 1)}%) are blank. '
                        "If this field is required downstream, those rows fail.",
                 fix_goal=f'Show me the rows where "{col["header"]}" is blank.',
             ))
@@ -483,3 +506,87 @@ def scan_sheet(con, columns: list[dict], meta: dict) -> dict:
             for level in ("error", "warning", "info")
         },
     }
+
+
+def _blank(col: str) -> str:
+    safe = col.replace('"', '""')
+    return f'("{safe}" IS NULL OR "{safe}" = \'\')'
+
+
+def _near_empty_rows(con, columns: list[dict]) -> dict:
+    """Rows that are blank in almost every column, and what little they hold.
+
+    THE reason this exists: a real sheet had 79 rows containing nothing but
+    `DrawingID = "NO DRAWING"`. Reported per column, that became NINE separate
+    findings — "79 rows have no PartNumber", "79 rows have no PartDesc", and so
+    on — burying the one fact the user needed, which is that 79 rows are junk.
+
+    Nine true statements that add up to a misleading report is still a bad
+    report. Collapse them.
+    """
+    names = [c["header"] for c in columns]
+    if len(names) < 4:
+        return {}                       # too narrow for "mostly blank" to mean anything
+
+    filled_expr = " + ".join(f"CASE WHEN {_blank(n)} THEN 0 ELSE 1 END" for n in names)
+    # A row filling under a fifth of its columns is structurally empty rather
+    # than merely incomplete. Below 4 columns the ratio is meaningless, hence
+    # the guard above.
+    threshold = max(1, len(names) // 5)
+
+    rows = con.execute(
+        f"SELECT COUNT(*) FROM base_raw WHERE ({filled_expr}) <= {threshold} "
+        f"AND ({filled_expr}) > 0"
+    ).fetchone()[0]
+    if not rows:
+        return {}
+
+    # Which columns those rows DO fill - that is the tell ("NO DRAWING").
+    held = []
+    for n in names:
+        c = con.execute(
+            f"SELECT COUNT(*) FROM base_raw WHERE ({filled_expr}) <= {threshold} "
+            f"AND ({filled_expr}) > 0 AND NOT {_blank(n)}"
+        ).fetchone()[0]
+        if c:
+            held.append((n, c))
+    held.sort(key=lambda t: -t[1])
+
+    examples = []
+    if held:
+        top = held[0][0].replace('"', '""')
+        examples = [
+            f'{held[0][0]} = {v!r}'
+            for (v,) in con.execute(
+                f'SELECT DISTINCT "{top}" FROM base_raw WHERE ({filled_expr}) <= '
+                f'{threshold} AND ({filled_expr}) > 0 AND NOT {_blank(held[0][0])} LIMIT 3'
+            ).fetchall()
+        ]
+
+    return {
+        "count": int(rows),
+        "threshold": threshold,
+        "held": held,
+        "examples": examples,
+        "filled_expr": filled_expr,
+    }
+
+
+def _blanks_excluding(con, columns: list[dict], near: dict, total_rows: int) -> dict:
+    """Blank counts per column, ignoring the structurally-empty rows.
+
+    Without this the same 79 junk rows are counted again in every column, and
+    the report says the same thing twenty times.
+    """
+    names = [c["header"] for c in columns]
+    if not names:
+        return {}
+    where = ""
+    if near:
+        where = f"WHERE ({near['filled_expr']}) > {near['threshold']}"
+    parts = ", ".join(
+        f"SUM(CASE WHEN {_blank(n)} THEN 1 ELSE 0 END) AS c{i}"
+        for i, n in enumerate(names)
+    )
+    row = con.execute(f"SELECT {parts} FROM base_raw {where}").fetchone()
+    return {n: int(row[i] or 0) for i, n in enumerate(names)}

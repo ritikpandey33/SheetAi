@@ -290,31 +290,9 @@ def _rows_as_cell_data(rows: list[list[str]], limit: int = 5) -> dict:
     return out
 
 
-def xlsx_to_rows(src_path: str) -> tuple[list[str], list[list[str]]]:
-    """XLSX/XLS -> (headers, rows) of plain strings.
-
-    Deliberately the same signature and the same rules as `univer_to_rows`, so
-    the two differ only in where the cells came from.
-    """
-    from python_calamine import CalamineWorkbook
-
+def _grid_to_table(grid: list[list[Any]]) -> tuple[list[str], list[list[str]]]:
+    """One sheet's cells -> (headers, rows), same rules as `univer_to_rows`."""
     from app.ai.sheet_tools import detect_header_row
-
-    wb = CalamineWorkbook.from_path(src_path)
-    if not wb.sheet_names:
-        return [], []
-
-    # First sheet that actually holds something. A workbook whose first tab is
-    # a blank cover sheet is common enough to matter, and the browser path did
-    # the same (first sheet with cellData).
-    grid: list[list[Any]] = []
-    for name in wb.sheet_names:
-        candidate = wb.get_sheet_by_name(name).to_python()
-        if any(any(c is not None and str(c).strip() != "" for c in row) for row in candidate):
-            grid = candidate
-            break
-    if not grid:
-        return [], []
 
     rows_all = [[_xlsx_value(c) for c in row] for row in grid]
     width = max((len(r) for r in rows_all), default=0)
@@ -336,6 +314,41 @@ def xlsx_to_rows(src_path: str) -> tuple[list[str], list[list[str]]]:
 
     body = [r for r in rows_all[header_row + 1:] if any(v != "" for v in r)]
     return headers, body
+
+
+def xlsx_sheets(src_path: str) -> list[tuple[str, list[str], list[list[str]]]]:
+    """EVERY populated tab in a workbook, as (name, headers, rows).
+
+    Workbooks routinely carry several related tables - a real one here has
+    SPARES, COMPONENTS and JOBS. Importing only the first silently discarded
+    two thirds of the upload, and the user found out by asking the AI where
+    their other sheets had gone.
+
+    Blank tabs are skipped rather than becoming empty sheets: a cover page or a
+    leftover "Sheet3" is not a table anyone wants in their project.
+    """
+    from python_calamine import CalamineWorkbook
+
+    wb = CalamineWorkbook.from_path(src_path)
+    out: list[tuple[str, list[str], list[list[str]]]] = []
+    for name in wb.sheet_names:
+        grid = wb.get_sheet_by_name(name).to_python()
+        if not any(
+            any(c is not None and str(c).strip() != "" for c in row) for row in grid
+        ):
+            continue
+        headers, rows = _grid_to_table(grid)
+        if headers:
+            out.append((name, headers, rows))
+    return out
+
+
+def xlsx_to_rows(src_path: str) -> tuple[list[str], list[list[str]]]:
+    """The FIRST populated tab. For callers that want exactly one table."""
+    sheets = xlsx_sheets(src_path)
+    if not sheets:
+        return [], []
+    return sheets[0][1], sheets[0][2]
 
 
 def ingest_xlsx_to_base(

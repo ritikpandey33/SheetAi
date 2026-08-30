@@ -241,3 +241,116 @@ def test_an_unreadable_file_fails_loudly(tmp_path):
     bad.write_text("this is not a workbook", encoding="utf-8")
     with pytest.raises(Exception):
         ingest_xlsx_to_base(str(bad), str(tmp_path / "out.parquet"))
+
+
+# ── Multi-sheet workbooks ────────────────────────────────────────────────────
+
+def _multi_xlsx(path, tabs):
+    """A workbook with several named tabs. `tabs` maps name -> rows."""
+    import zipfile
+
+    def col(i):
+        s = ""
+        i += 1
+        while i:
+            i, r = divmod(i - 1, 26)
+            s = chr(65 + r) + s
+        return s
+
+    sheet_xml = {}
+    for idx, (name, rows) in enumerate(tabs.items(), start=1):
+        body = []
+        for r, row in enumerate(rows, start=1):
+            cells = "".join(
+                f'<c r="{col(c)}{r}" t="inlineStr"><is><t>{v}</t></is></c>'
+                for c, v in enumerate(row) if v != ""
+            )
+            body.append(f'<row r="{r}">{cells}</row>')
+        sheet_xml[idx] = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            f'<sheetData>{"".join(body)}</sheetData></worksheet>'
+        )
+
+    names = list(tabs)
+    with zipfile.ZipFile(path, "w") as z:
+        overrides = "".join(
+            f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.'
+            'spreadsheetml.worksheet+xml"/>'
+            for i in sheet_xml
+        )
+        z.writestr("[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            + overrides + '</Types>')
+        z.writestr("_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>')
+        sheets = "".join(
+            f'<sheet name="{n}" sheetId="{i}" r:id="rId{i}"/>'
+            for i, n in enumerate(names, start=1)
+        )
+        z.writestr("xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            f'<sheets>{sheets}</sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + "".join(
+                f'<Relationship Id="rId{i}" Type="http://schemas.openxmlformats.org/'
+                f'officeDocument/2006/relationships/worksheet" '
+                f'Target="worksheets/sheet{i}.xml"/>' for i in sheet_xml
+            ) + '</Relationships>')
+        for i, xml in sheet_xml.items():
+            z.writestr(f"xl/worksheets/sheet{i}.xml", xml)
+    return str(path)
+
+
+def test_every_populated_tab_is_imported(tmp_path):
+    """A workbook is usually SEVERAL tables. A real upload carried SPARES,
+    COMPONENTS and JOBS; importing only the first silently discarded two
+    thirds of it, and the user found out by asking the AI where the rest had
+    gone."""
+    from app.files.ingest import xlsx_sheets
+
+    path = _multi_xlsx(tmp_path / "wb.xlsx", {
+        "SPARES": [["PartNumber", "Qty"], ["KX1", "4"], ["KX2", "9"]],
+        "COMPONENTS": [["ComponentName"], ["Turbocharger"]],
+        "JOBS": [["ActivityName", "Interval"], ["Inspect", "6m"]],
+    })
+    sheets = xlsx_sheets(path)
+    assert [name for name, _, _ in sheets] == ["SPARES", "COMPONENTS", "JOBS"]
+    assert sheets[0][1] == ["PartNumber", "Qty"]
+    assert len(sheets[0][2]) == 2
+    assert sheets[2][1] == ["ActivityName", "Interval"]
+
+
+def test_blank_tabs_are_skipped(tmp_path):
+    """A cover page or a leftover Sheet3 is not a table anyone wants in their
+    project."""
+    from app.files.ingest import xlsx_sheets
+
+    path = _multi_xlsx(tmp_path / "wb.xlsx", {
+        "Data": [["A"], ["1"]],
+        "Sheet3": [["", ""], ["", ""]],
+    })
+    assert [n for n, _, _ in xlsx_sheets(path)] == ["Data"]
+
+
+def test_single_table_helper_still_returns_the_first_tab(tmp_path):
+    from app.files.ingest import xlsx_to_rows
+
+    path = _multi_xlsx(tmp_path / "wb.xlsx", {
+        "First": [["A"], ["1"]],
+        "Second": [["B"], ["2"]],
+    })
+    headers, rows = xlsx_to_rows(path)
+    assert headers == ["A"] and rows == [["1"]]

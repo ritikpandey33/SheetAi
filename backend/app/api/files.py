@@ -14,7 +14,13 @@ from app.db.models import User, Project, File, Sheet
 
 from app.files.parsers import parse_pdf_to_markdown, parse_file_bytes_to_markdown
 from app.files.sheet_builder import detect_tables, create_multi_sheet_snapshot
-from app.files.ingest import ingest_csv_to_base, ingest_xlsx_to_base, base_file_key
+from app.files.ingest import (
+    base_file_key,
+    ingest_csv_to_base,
+    ingest_rows_to_base,
+    ingest_xlsx_to_base,
+    xlsx_sheets,
+)
 from app.files.base_sheet import base_from_univer
 from app.files.base_store import get_base_file_store
 from app.db.cleanup import purge_file
@@ -290,59 +296,116 @@ async def import_base(
         uploads_dir = "uploads"
         os.makedirs(uploads_dir, exist_ok=True)
         tmp_src = os.path.join(uploads_dir, f"{uuid.uuid4().hex}.{ext}")
-        tmp_parquet = os.path.join(uploads_dir, f"{uuid.uuid4().hex}.parquet")
 
         try:
             # Stream to disk — never hold the upload in memory.
             with open(tmp_src, "wb") as buffer:
                 shutil.copyfileobj(file.file, buffer)
 
-            # CPU-bound and multi-second on large files: keep it off the event
-            # loop or it stalls every other request on this worker.
-            info = await asyncio.to_thread(
-                reader, os.path.abspath(tmp_src), os.path.abspath(tmp_parquet)
-            )
+            # A workbook is often SEVERAL tables, not one. A real upload here
+            # carried SPARES, COMPONENTS and JOBS; importing only the first
+            # silently discarded two thirds of it, and the user found out by
+            # asking the AI where their other sheets had gone.
+            #
+            # Each tab becomes its own File + Sheet, because one Sheet is one
+            # base file is one table — that is the data model, and it is also
+            # what lets the AI join two of them later via attachments.
+            src_abs = os.path.abspath(tmp_src)
+            if ext == "csv":
+                tables = [(None, None)]          # one table, read by the reader
+            else:
+                tables = [(name, (headers, rows))
+                          for name, headers, rows in
+                          await asyncio.to_thread(xlsx_sheets, src_abs)]
+                if not tables:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="That workbook has no readable sheets.",
+                    )
 
-            sheet_id = uuid.uuid4()
-            base_url = await asyncio.to_thread(
-                get_base_file_store().put, tmp_parquet, base_file_key(sheet_id)
-            )
+            stem = filename.rsplit(".", 1)[0] or filename
+            created = []
 
-            base_name = filename.rsplit(".", 1)[0] or filename
-            new_file = File(
-                project_id=project.id,
-                user_id=current_user.id,
-                original_filename=filename,
-                file_type="csv",
-                storage_url=base_url,
-                parse_status="done",
-            )
-            db.add(new_file)
-            await db.flush()
+            for tab_name, table in tables:
+                sheet_id = uuid.uuid4()
+                tmp_parquet = os.path.join(uploads_dir, f"{uuid.uuid4().hex}.parquet")
+                try:
+                    # CPU-bound and multi-second on large files: keep it off the
+                    # event loop or it stalls every other request on this worker.
+                    if table is None:
+                        info = await asyncio.to_thread(
+                            reader, src_abs, os.path.abspath(tmp_parquet)
+                        )
+                    else:
+                        headers, rows = table
+                        info = await asyncio.to_thread(
+                            ingest_rows_to_base, headers, rows,
+                            os.path.abspath(tmp_parquet),
+                        )
+                    base_url = await asyncio.to_thread(
+                        get_base_file_store().put, tmp_parquet,
+                        base_file_key(sheet_id),
+                    )
+                finally:
+                    if os.path.exists(tmp_parquet):
+                        try:
+                            os.remove(tmp_parquet)
+                        except OSError:
+                            pass
 
-            new_sheet = Sheet(
-                id=sheet_id,
-                file_id=new_file.id,
-                project_id=project.id,
-                user_id=current_user.id,
-                name=base_name,
-                base_file_url=base_url,
-                base_row_count=info["row_count"],
-                base_col_schema=info["columns"],
-                row_count=info["row_count"],
-                col_count=len(info["columns"]),
-            )
-            db.add(new_sheet)
+                # One File row per tab. The sidebar lists files, so a workbook
+                # imported as a single File would hide every tab but the first
+                # behind a row the user cannot expand.
+                label = stem if tab_name is None else f"{stem} - {tab_name}"
+                new_file = File(
+                    project_id=project.id,
+                    user_id=current_user.id,
+                    original_filename=(
+                        filename if tab_name is None else f"{filename} [{tab_name}]"
+                    ),
+                    file_type=ext,
+                    storage_url=base_url,
+                    parse_status="done",
+                )
+                db.add(new_file)
+                await db.flush()
+
+                db.add(Sheet(
+                    id=sheet_id,
+                    file_id=new_file.id,
+                    project_id=project.id,
+                    user_id=current_user.id,
+                    name=label,
+                    base_file_url=base_url,
+                    base_row_count=info["row_count"],
+                    base_col_schema=info["columns"],
+                    row_count=info["row_count"],
+                    col_count=len(info["columns"]),
+                ))
+                created.append({
+                    "file_id": str(new_file.id),
+                    "sheet_id": str(sheet_id),
+                    "name": label,
+                    "row_count": info["row_count"],
+                    "columns": [c["name"] for c in info["columns"]],
+                })
+
             await db.commit()
 
+            first = created[0]
             return {
-                "file_id": str(new_file.id),
-                "sheet_id": str(sheet_id),
+                # The first sheet, so existing callers that navigate straight to
+                # `sheet_id` keep working unchanged.
+                "file_id": first["file_id"],
+                "sheet_id": first["sheet_id"],
                 "project_id": str(project.id),
-                "row_count": info["row_count"],
-                "columns": [c["name"] for c in info["columns"]],
+                "row_count": first["row_count"],
+                "columns": first["columns"],
+                # Every tab that was imported. One entry for a CSV.
+                "sheets": created,
                 "ingest_ms": info["build_ms"],
                 "base_bytes": info["bytes"],
+                "sheet_count": len(created),
             }
         except HTTPException:
             raise
@@ -350,12 +413,13 @@ async def import_base(
             print(f"[import-base] Failed for {filename}: {e}")
             raise HTTPException(status_code=500, detail=f"Import failed: {e}")
         finally:
-            for p in (tmp_src, tmp_parquet):
-                if os.path.exists(p):
-                    try:
-                        os.remove(p)
-                    except OSError:
-                        pass
+            # Per-tab parquet files are cleaned up inside the loop; only the
+            # uploaded source is left to remove here.
+            if os.path.exists(tmp_src):
+                try:
+                    os.remove(tmp_src)
+                except OSError:
+                    pass
 
 
 @router.post("/{file_id}/create-sheets")

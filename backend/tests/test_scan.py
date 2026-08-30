@@ -280,3 +280,51 @@ def test_every_finding_is_actionable_or_honest(scan):
     for f in report["findings"]:
         assert f["fix_goal"] is None or isinstance(f["fix_goal"], str)
         assert f["title"] and f["count"] >= 0
+
+
+# ── Junk rows collapse into ONE finding ──────────────────────────────────────
+
+def test_rows_that_are_empty_except_a_placeholder_are_one_finding(scan):
+    """From a real upload. 79 rows contained nothing but
+    `DrawingID = "NO DRAWING"`, and reporting it per column produced NINE
+    findings — "79 rows have no PartNumber", "79 rows have no PartDesc" ... —
+    burying the one fact that mattered: 79 rows are junk.
+
+    Nine true statements adding up to a misleading report is still a bad
+    report.
+    """
+    headers = ["PartNumber", "PartDesc", "ModelName", "Qty", "DrawingID"]
+    rows = [[f"KX{i}", f"Part {i}", "W6X52", "4", "DRW-1"] for i in range(40)]
+    rows += [["", "", "", "", "NO DRAWING"] for _ in range(10)]
+
+    report = scan(headers, rows)
+    junk = find(report, "near_empty_rows")
+    assert junk["count"] == 10
+    assert "DrawingID" in junk["title"]
+    assert any("NO DRAWING" in e for e in junk["examples"])
+
+    # And the blank columns must NOT each be reported again.
+    assert "blanks" not in kinds(report), [f["title"] for f in report["findings"]]
+
+
+def test_genuine_partial_blanks_are_still_reported(scan):
+    """The collapse must not swallow real gaps: a row missing ONE field is
+    incomplete, not junk."""
+    headers = ["PartNumber", "PartDesc", "ModelName", "Qty", "DrawingID"]
+    rows = [[f"KX{i}", f"Part {i}", "W6X52", "4", "DRW-1"] for i in range(40)]
+    for r in rows[:10]:
+        r[3] = ""                       # only Qty missing
+
+    report = scan(headers, rows)
+    assert "near_empty_rows" not in kinds(report)
+    blanks = find(report, "blanks")
+    assert blanks["column"] == "Qty"
+    assert blanks["count"] == 10
+
+
+def test_a_narrow_sheet_is_never_called_near_empty(scan):
+    """With 2 or 3 columns, "mostly blank" has no meaning — a row with one of
+    two fields filled is ordinary."""
+    headers = ["Vendor", "Note"]
+    rows = [["Acme", ""] for _ in range(30)]
+    assert "near_empty_rows" not in kinds(scan(headers, rows))
