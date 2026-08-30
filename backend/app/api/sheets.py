@@ -34,6 +34,7 @@ from app.files.ingest import ingest_csv_to_base, ingest_xlsx_to_base
 from app.db.cleanup import release_base_file
 from app.ai import projection
 from app.ai.projection import get_base_projection
+from app.ai.scan import scan_sheet
 from app.ai.sheet_writes import compute_write, WriteError
 from app.ai import agent as sheet_agent
 from app.api.auth import get_current_user
@@ -529,3 +530,40 @@ async def delete_attachment(
     release_base_file(url)
     projection.evict(sheet.base_file_url)
     return {"deleted": True}
+
+
+# ── Scan: what is wrong with this sheet ──────────────────────────────────────
+
+@router.get("/{sheet_id}/scan")
+async def scan_sheet_endpoint(
+    sheet_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Deterministic findings about the sheet's current state.
+
+    No model is called: an NPI either passes its check digit or it does not.
+    That is what makes the counts exact and the whole report free to run on
+    every load, and it is why this can be the first thing a user sees instead
+    of a blank chat box.
+    """
+    sheet = await _base_sheet_or_404(sheet_id, current_user, db)
+    headers = [c.get("name") for c in (sheet.base_col_schema or [])]
+    deltas = await get_deltas(db, sheet.id)
+    attachments = await get_sheet_attachments(db, sheet.id)
+
+    def run():
+        con, columns, meta = get_base_projection(
+            sheet.base_file_url, headers, sheet.name, deltas, attachments
+        )
+        return scan_sheet(con, columns, meta)
+
+    try:
+        # Scans a column at a time over the whole sheet; measured at 0.2-0.7s
+        # on real files, which is far too long to hold the event loop.
+        return await asyncio.to_thread(run)
+    except FileNotFoundError:
+        raise HTTPException(status_code=410, detail="Base file is no longer available")
+    except Exception as e:
+        logger.exception("scan failed")
+        raise HTTPException(status_code=500, detail=f"Scan failed: {e}")

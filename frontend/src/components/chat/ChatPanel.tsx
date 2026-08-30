@@ -118,6 +118,9 @@ interface ChatPanelProps {
   onHide?: () => void;
   /** Tables the AI can query on this sheet, offered as `@` completions. */
   tables?: { name: string; hint: string }[];
+  /** A prompt pushed in from elsewhere (a scan finding's Fix button). Fills
+   *  the composer rather than sending: the user still decides. */
+  prefill?: { text: string; goalMode?: boolean; nonce: number } | null;
 }
 
 const ACCEPTED_TYPES = '.pdf,.png,.jpg,.jpeg,.webp';
@@ -146,6 +149,7 @@ export const ChatPanel = ({
   onToggleFullscreen,
   onHide,
   tables = [],
+  prefill = null,
 }: ChatPanelProps) => {
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [input, setInput] = useState('');
@@ -739,6 +743,20 @@ export const ChatPanel = ({
       handleSend();
     }
   };
+
+  // A finding's Fix button lands here. Deliberately fills the box instead of
+  // sending: the user reads what is about to be asked, and can edit it. The
+  // nonce is what lets the SAME finding be clicked twice.
+  useEffect(() => {
+    if (!prefill) return;
+    setInput(prefill.text);
+    if (prefill.goalMode) setAgentMode(true);
+    requestAnimationFrame(() => {
+      const el = composerRef.current;
+      el?.focus();
+      el?.setSelectionRange(prefill.text.length, prefill.text.length);
+    });
+  }, [prefill?.nonce]);   // eslint-disable-line react-hooks/exhaustive-deps
 
   // Grow the composer to fit what's been typed, up to a cap.
   //

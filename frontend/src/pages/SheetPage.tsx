@@ -5,6 +5,7 @@ import { ExportButton } from '../components/spreadsheet/ExportButton';
 import { ChatPanel } from '../components/chat/ChatPanel';
 import { useChatLayout, ChatResizeHandle, ChatReopenButton } from '../components/chat/ChatDock';
 import { AttachmentBar } from '../components/spreadsheet/AttachmentBar';
+import { ScanPanel } from '../components/spreadsheet/ScanPanel';
 import { useUiStore } from '../stores/uiStore';
 import {
   attachFile,
@@ -86,6 +87,16 @@ export const SheetPage = () => {
   const [attaching, setAttaching] = useState<string | null>(null);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
+
+  // The scan re-runs whenever the data changes — a report describing the state
+  // before a fix is worse than none, because the user has been told it is
+  // current.
+  const [scanKey, setScanKey] = useState(0);
+  // A finding's Fix button fills the composer. The nonce lets the same finding
+  // be clicked twice.
+  const [chatPrefill, setChatPrefill] = useState<
+    { text: string; goalMode?: boolean; nonce: number } | null
+  >(null);
 
   const univerInstanceRef = useRef<Univer | null>(null);
   const sheetIdRef = useRef<string | null>(null);
@@ -205,6 +216,9 @@ export const SheetPage = () => {
   // would tear down the whole grid for a simple edit.
   const handleBaseDataChanged = useCallback(() => {
     windowedRef.current?.refresh();
+    // Re-scan: a report describing the state BEFORE a fix is worse than none,
+    // because the user has been told it is current.
+    setScanKey((k) => k + 1);
   }, []);
 
   /** New formatting rules from the AI — store and apply without a refetch. */
@@ -450,6 +464,17 @@ export const SheetPage = () => {
         </div>
       </div>
 
+      {/* What is wrong with this sheet — shown before the user has to ask */}
+      {sheetId && sheetData && (
+        <ScanPanel
+          sheetId={sheetId}
+          refreshKey={scanKey}
+          onFix={(goal) =>
+            setChatPrefill({ text: goal, goalMode: false, nonce: Date.now() })
+          }
+        />
+      )}
+
       {/* Tables attached to this sheet, if any */}
       <AttachmentBar
         attachments={attachments}
@@ -544,6 +569,7 @@ export const SheetPage = () => {
                 onActionsReceived={handleActionsReceived}
                 onDataChanged={handleBaseDataChanged}
                 onFormatRules={handleFormatRules}
+                prefill={chatPrefill}
                 tables={[
                   { name: 'sheet', hint: 'this sheet' },
                   ...attachments.map((a) => ({
