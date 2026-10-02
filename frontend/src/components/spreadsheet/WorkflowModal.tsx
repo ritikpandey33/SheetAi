@@ -40,7 +40,9 @@ export const WorkflowModal = ({ sheetId, sheetName, onClose, onApplied }: Props)
 
   const refresh = () =>
     listWorkflows()
-      .then(setWorkflows)
+      // Pipelines take a file in from the Workflows page; only replay
+      // workflows are something to "run here".
+      .then((all) => setWorkflows(all.filter((w) => w.kind !== 'pipeline')))
       .catch((e) => setError(workflowError(e)))
       .finally(() => setLoading(false));
 

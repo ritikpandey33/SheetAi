@@ -6,6 +6,27 @@ export interface WorkflowStep {
   columns: string[];
 }
 
+/** A check every incoming row must pass. `predicate_sql` is what runs; `text`
+ *  is the user's own wording, kept so the rule stays readable. */
+export interface WorkflowRule {
+  id?: string;
+  name: string;
+  text?: string;
+  predicate_sql: string;
+  severity: 'block' | 'warn';
+  /** Only right after the rule was written: how it did on real rows. Not saved. */
+  sample_check?: { sheet: string; failing: number; rows: number } | null;
+}
+
+export interface WorkflowTarget {
+  sheet_id: string;
+  /** target column -> SQL over the incoming file (`s."Their Column"`). Columns
+   *  left out are matched by name. */
+  mapping: Record<string, string>;
+  route_where?: string;
+  dedupe_key: string[];
+}
+
 export interface Workflow {
   id: string;
   name: string;
@@ -16,6 +37,14 @@ export interface Workflow {
   source_sheet_name: string | null;
   run_count: number;
   created_at: string | null;
+  /** 'replay' = steps run on a sheet you pick. 'pipeline' = a file is sent to
+   *  the workflow and lands in its target. */
+  kind: 'replay' | 'pipeline';
+  rules: WorkflowRule[];
+  targets: WorkflowTarget[];
+  auto_land: boolean;
+  /** What the user told the workflow about the documents it receives. */
+  instructions: string;
 }
 
 export interface PreflightStep {
@@ -65,4 +94,162 @@ export const workflowError = (e: any): string => {
   const d = e?.response?.data?.detail;
   if (typeof d === 'string' && d.trim()) return d;
   return e?.message || 'Something went wrong';
+};
+
+// ── Pipelines: a file is sent to the workflow ────────────────────────────────
+
+export interface PipelineInput {
+  name?: string;
+  description?: string;
+  steps?: { sql: string; purpose: string }[];
+  /** Lift the cleaning steps from a sheet that was cleaned by hand. */
+  steps_from_sheet_id?: string;
+  rules?: WorkflowRule[];
+  targets?: WorkflowTarget[];
+  auto_land?: boolean;
+  instructions?: string;
+}
+
+/** Plain English -> the stored condition a run checks. The model writes it
+ *  once, here; runs execute the SQL with no model involved. */
+export const ruleFromText = async (
+  text: string,
+  columns: string[],
+  sampleSheetId?: string
+): Promise<WorkflowRule> =>
+  (
+    await api.post('/api/workflows/rule-from-text', {
+      text,
+      columns,
+      sample_sheet_id: sampleSheetId || null,
+    })
+  ).data;
+
+export const createPipeline = async (input: PipelineInput): Promise<Workflow> =>
+  (await api.post('/api/workflows/pipeline', input)).data;
+
+export const updateWorkflow = async (id: string, input: PipelineInput): Promise<Workflow> =>
+  (await api.patch(`/api/workflows/${id}`, input)).data;
+
+export interface RunTargetReport {
+  sheet_id: string;
+  sheet_name: string;
+  routed: number;
+  held: number;
+  duplicates: number;
+  landing: number;
+  columns_filled: string[];
+  columns_empty: string[];
+}
+
+export interface RunReport {
+  rows_in?: number;
+  held?: number;
+  incoming_columns?: string[];
+  /** Present when the file was a PDF or image read into the sheet's columns. */
+  document?: { rows_extracted: number; unverified: number; rows_dropped: number };
+  steps?: PreflightStep[];
+  rules?: { id?: string; name: string; severity: 'block' | 'warn'; failing: number }[];
+  targets?: RunTargetReport[];
+}
+
+export interface LandedEntry {
+  sheet_id: string;
+  sheet_name: string;
+  batch_id: string;
+  rows: number;
+}
+
+/** staged -> ready -> landed | needs_review (landed, some rows held);
+ *  failed; undone. Nothing is in a target sheet before `landed`. */
+export type RunStatus = 'staged' | 'ready' | 'landed' | 'needs_review' | 'failed' | 'undone';
+
+export interface WorkflowRun {
+  id: string;
+  workflow_id: string;
+  status: RunStatus;
+  source_filename: string | null;
+  staging_sheet_id: string | null;
+  staging_project_id?: string | null;
+  report: RunReport;
+  landed: LandedEntry[];
+  error: string | null;
+  created_at: string | null;
+  finished_at: string | null;
+  can_undo?: boolean;
+}
+
+export const startRun = async (workflowId: string, file: File): Promise<WorkflowRun> => {
+  const form = new FormData();
+  form.append('file', file);
+  return (
+    await api.post(`/api/workflows/${workflowId}/runs`, form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    })
+  ).data;
+};
+
+export const listRuns = async (workflowId: string): Promise<WorkflowRun[]> =>
+  (await api.get(`/api/workflows/${workflowId}/runs`)).data.runs ?? [];
+
+export const getRun = async (runId: string): Promise<WorkflowRun> =>
+  (await api.get(`/api/workflow-runs/${runId}`)).data;
+
+export const landRun = async (runId: string): Promise<WorkflowRun> =>
+  (await api.post(`/api/workflow-runs/${runId}/land`)).data;
+
+export const undoRun = async (runId: string): Promise<WorkflowRun> =>
+  (await api.post(`/api/workflow-runs/${runId}/undo`)).data;
+
+export const reprocessRun = async (runId: string): Promise<WorkflowRun> =>
+  (await api.post(`/api/workflow-runs/${runId}/reprocess`)).data;
+
+export const discardRun = async (runId: string): Promise<void> => {
+  await api.delete(`/api/workflow-runs/${runId}`);
+};
+
+/** The rows one run added to one sheet, in that sheet's columns. */
+export const downloadBatch = async (
+  runId: string,
+  sheetId: string,
+  fallbackName: string,
+  format: 'xlsx' | 'csv' = 'xlsx'
+): Promise<void> => {
+  // Blob, not a link: the endpoint needs the Authorization header.
+  const res = await api.get(`/api/workflow-runs/${runId}/download`, {
+    params: { sheet_id: sheetId, format },
+    responseType: 'blob',
+  });
+  const disposition = res.headers?.['content-disposition'];
+  const match =
+    typeof disposition === 'string'
+      ? /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition)
+      : null;
+  const url = URL.createObjectURL(res.data as Blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = match ? decodeURIComponent(match[1]) : `${fallbackName}.${format}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+};
+
+/** The sheet's CURRENT column names (after renames), which is what a mapping
+ *  has to be written against. */
+export const sheetColumns = async (sheetId: string): Promise<string[]> =>
+  (await api.get(`/api/sheets/${sheetId}/rows`, { params: { start: 0, count: 1 } })).data
+    .columns ?? [];
+
+/** Upload a file as a new sheet in a project. Returns the new sheet's id (the
+ *  first tab's, for a workbook). */
+export const uploadSheet = async (projectId: string, file: File): Promise<string> => {
+  const form = new FormData();
+  form.append('file', file);
+  form.append('project_id', projectId);
+  return (
+    await api.post('/api/files/import-base', form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+    })
+  ).data.sheet_id;
 };

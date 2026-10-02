@@ -14,19 +14,21 @@ file, talk to it in plain English, get clean, queryable data back at any scale. 
   dates rather than trusting the tail.
 - Doc map + how docs are organised: **`docs/README.md`**.
 
-> **🟢 No open problem files (2026-08-26).** The write-path blocker is resolved: the AI now
-> changes data by writing **SQL through `run_sql`**, and the enumerated write vocabulary is
-> deleted (`docs/decisions.md` D22, which supersedes D21). Start from the latest work-progress
-> entry: [`docs/work_progress/2026-08-26-sql-write-path.md`](docs/work_progress/2026-08-26-sql-write-path.md).
-> Blob storage is **deleted** — every sheet is a Parquet base file + delta log, the Analytics
-> page is gone, and the migration dropping `sheet_data`/`storage_mode` has been **applied**
-> (`d3f9c1b7a204`; the DB is an empty slate apart from users + projects).
-> **Known gap:** `api/ai.py` ends every turn with `validated["actions"] = []`, so formatting
-> (`format_cells`, `highlight_rows_where`, `freeze_row`, …) never reaches the grid. The facade
-> lane is unwired — see the latest work_progress entry.
-> **The agentic layer is now unblocked** — agreed direction is LangChain **deepagents** on
-> LangGraph for orchestration only, keeping `run_sql` as the general tool. All of this work is
-> uncommitted, in the working tree.
+> **🟡 Two open problem files (2026-10-01)** — list `docs/problems/` and read them:
+> `2026-10-01-02` is user-facing (a write that joins an attached table breaks the grid and
+> export), `2026-10-01-01` is a dead-code cleanup.
+> **Current work: pipeline workflows** — a file arrives, is cleaned and checked, and lands in a
+> target sheet in the target's format. Plan: `docs/plans/2026-10-01-workflows-pipeline.md`.
+> Built: the run engine, the Workflows page at `/workflows`, PDF/image sources and
+> plain-English rules; start from
+> [`docs/work_progress/2026-10-02-pdf-sources-and-english-rules.md`](docs/work_progress/2026-10-02-pdf-sources-and-english-rules.md).
+> Next is email intake (local dev: poll a Gmail inbox over IMAP).
+> **State of the code:** every sheet is a Parquet base file + delta log; the AI reads and writes
+> through `run_sql` (D22); the agentic layer is built on **pydantic-ai** (`app/ai/agent.py`),
+> not LangChain; formatting is stored as rules. The DB is at migration `c5d7a1e3f820`.
+> **Never verified in a browser:** PDF runs and English rules on the Workflows page (CSV runs
+> were confirmed by the user), drag-and-drop attachments, the `@` menu, the chat layout
+> work of 2026-08-29.
 
 ## Keep the docs current — standing rule (don't wait to be asked)
 When you change the product, the design, or fix a problem, update the matching doc **in the same

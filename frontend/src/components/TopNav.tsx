@@ -48,6 +48,9 @@ export const TopNav = () => {
           <NavLink to="/" className={navLinkClasses} end>
             Dashboard
           </NavLink>
+          <NavLink to="/workflows" className={navLinkClasses}>
+            Workflows
+          </NavLink>
           <NavLink to="/settings" className={navLinkClasses}>
             Settings
           </NavLink>

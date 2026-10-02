@@ -5,6 +5,7 @@ import { RegisterPage } from './pages/RegisterPage';
 import { SheetPage } from './pages/SheetPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { WorkflowsPage } from './pages/WorkflowsPage';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { Layout } from './components/Layout';
 import UniverTest from './pages/UniverTest';
@@ -53,6 +54,20 @@ function App() {
             </ProtectedRoute>
           } 
         />
+        {/* Workflows: send a file to a workflow and watch it land */}
+        {['/workflows', '/workflows/:workflowId'].map((path) => (
+          <Route
+            key={path}
+            path={path}
+            element={
+              <ProtectedRoute>
+                <Layout>
+                  <WorkflowsPage />
+                </Layout>
+              </ProtectedRoute>
+            }
+          />
+        ))}
         {/* Settings Route */}
         <Route
           path="/settings"
