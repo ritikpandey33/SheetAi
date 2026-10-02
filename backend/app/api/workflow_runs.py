@@ -87,6 +87,9 @@ def _run_view(run: WorkflowRun, **extra) -> dict:
         "error": run.error,
         "created_at": run.created_at.isoformat() if run.created_at else None,
         "finished_at": run.finished_at.isoformat() if run.finished_at else None,
+        "inbound_message_id": (
+            str(run.inbound_message_id) if run.inbound_message_id else None
+        ),
         **extra,
     }
 
@@ -179,7 +182,8 @@ def _current_columns(base_url: str, deltas: list[dict]) -> list[str]:
 
 
 async def _stage_document(
-    db: AsyncSession, user: User, workflow: Workflow, data: bytes, filename: str
+    db: AsyncSession, user: User, workflow: Workflow, data: bytes, filename: str,
+    *, text: str | None = None, email_note: str = "",
 ) -> tuple[Sheet, dict]:
     """A PDF or image, read INTO the first target's columns.
 
@@ -200,11 +204,13 @@ async def _stage_document(
 
     from app.ai.llm_json import LLMError, call_json
 
-    text = await parse_file_bytes_to_markdown(data, filename)
+    if text is None:
+        text = await parse_file_bytes_to_markdown(data, filename)
     try:
         result = await extract_rows(
             text, columns, call_json,
             instructions=(workflow.source or {}).get("instructions") or "",
+            email_note=email_note,
             filename=filename,
         )
     except (ExtractionError, LLMError) as e:
@@ -444,41 +450,54 @@ async def land_run(
 
 # ── Endpoints: start and list runs ───────────────────────────────────────────
 
-@workflow_router.post("/{workflow_id}/runs")
-async def start_run(
-    workflow_id: UUID,
-    file: UploadFile = FastAPIFile(...),
-    current_user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Put a file through a pipeline workflow.
+def file_ext(filename: str) -> str:
+    return filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
 
-    Returns the run with its measured report. Unless the workflow lands
-    automatically, nothing has been written to a target yet.
+
+def accepts(filename: str) -> bool:
+    ext = file_ext(filename)
+    return ext in _READERS or ext in _DOCUMENTS
+
+
+async def run_file(
+    db: AsyncSession,
+    user: User,
+    workflow: Workflow,
+    data: bytes,
+    filename: str,
+    *,
+    text: str | None = None,
+    email_note: str = "",
+    inbound_message_id=None,
+) -> WorkflowRun:
+    """Put one file through a pipeline workflow: stage, process, maybe land.
+
+    The single entry point for every way a file arrives — the drop zone and
+    the email inbox both come through here, so they cannot drift apart.
+    `text` is the document's already-parsed text when the caller has it (the
+    inbox parses to decide whether a file is relevant, and must not pay the
+    parser twice). Raises HTTPException with a user-facing message.
     """
-    workflow = await _workflow_or_404(workflow_id, current_user, db)
     if workflow.kind != "pipeline":
         raise HTTPException(
             status_code=400,
             detail="This workflow replays steps on a sheet you choose; it has no "
                    "target to send a file to.",
         )
-    filename = file.filename or "upload.csv"
-    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
-    if ext not in _READERS and ext not in _DOCUMENTS:
+    ext = file_ext(filename)
+    if not accepts(filename):
         raise HTTPException(
             status_code=400,
             detail="Send a .csv, .xlsx, .xls, .pdf or an image (.png, .jpg).",
         )
+    if len(data) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="That file is over 50 MB.")
 
     document: dict | None = None
     if ext in _DOCUMENTS:
-        data = await file.read()
-        if len(data) > 50 * 1024 * 1024:
-            raise HTTPException(status_code=400, detail="That file is over 50 MB.")
         try:
             staging, document = await _stage_document(
-                db, current_user, workflow, data, filename
+                db, user, workflow, data, filename, text=text, email_note=email_note,
             )
         except HTTPException:
             raise
@@ -490,9 +509,9 @@ async def start_run(
         src = os.path.join(_WORK_DIR, f"{uuid.uuid4().hex}.{ext}")
         try:
             with open(src, "wb") as out:
-                shutil.copyfileobj(file.file, out)
+                out.write(data)
             try:
-                staging = await _stage_upload(db, current_user, workflow, src, filename, ext)
+                staging = await _stage_upload(db, user, workflow, src, filename, ext)
             except HTTPException:
                 raise
             except Exception as e:
@@ -508,20 +527,41 @@ async def start_run(
     run = WorkflowRun(
         id=uuid.uuid4(),
         workflow_id=workflow.id,
-        user_id=current_user.id,
+        user_id=user.id,
         status="staged",
         source_filename=filename,
         staging_sheet_id=staging.id,
+        inbound_message_id=inbound_message_id,
         report={"document": document} if document else {},
         landed=[],
     )
     db.add(run)
     await db.commit()
 
-    await process_run(db, current_user, workflow, run, staging)
+    await process_run(db, user, workflow, run, staging)
     if run.status == "ready" and workflow.auto_land:
-        await land_run(db, current_user, workflow, run, staging)
-    return _run_view(run, staging_project_id=str(staging.project_id))
+        await land_run(db, user, workflow, run, staging)
+    run.staging_project_id = staging.project_id          # for the view only
+    return run
+
+
+@workflow_router.post("/{workflow_id}/runs")
+async def start_run(
+    workflow_id: UUID,
+    file: UploadFile = FastAPIFile(...),
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Put a file through a pipeline workflow.
+
+    Returns the run with its measured report. Unless the workflow lands
+    automatically, nothing has been written to a target yet.
+    """
+    workflow = await _workflow_or_404(workflow_id, current_user, db)
+    run = await run_file(
+        db, current_user, workflow, await file.read(), file.filename or "upload.csv"
+    )
+    return _run_view(run, staging_project_id=str(run.staging_project_id))
 
 
 @workflow_router.get("/{workflow_id}/runs")

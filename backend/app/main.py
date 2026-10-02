@@ -60,6 +60,23 @@ from app.api.workflow_runs import router as runs_router, workflow_router as work
 app.include_router(workflow_runs_router, prefix="/api/workflows", tags=["Workflows"])
 app.include_router(runs_router, prefix="/api/workflow-runs", tags=["Workflows"])
 
+# Email intake: a workflow's own address, read from one IMAP mailbox.
+from app.api.inbox import router as inbox_router, workflow_router as workflow_inbox_router
+app.include_router(workflow_inbox_router, prefix="/api/workflows", tags=["Workflows"])
+app.include_router(inbox_router, prefix="/api/inbox", tags=["Inbox"])
+
+
+@app.on_event("startup")
+async def _start_inbox_polling():
+    """Poll the workflow mailbox in the background — only when one is
+    configured, so a fresh checkout without credentials starts as before."""
+    import asyncio
+    from app.api.inbox import poll_forever
+    from app.inbox.imap import config_from_env
+
+    if config_from_env() is not None:
+        app.state.inbox_task = asyncio.create_task(poll_forever())
+
 
 @app.get("/health")
 async def health_check():

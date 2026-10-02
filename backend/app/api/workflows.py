@@ -9,7 +9,7 @@ preview, not halfway through the data.
 """
 import asyncio
 import logging
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -48,7 +48,22 @@ def _view(w: Workflow) -> dict:
         "targets": w.targets or [],
         "auto_land": bool(w.auto_land),
         "instructions": (w.source or {}).get("instructions") or "",
+        # Email intake. The address exists only when a mailbox is configured.
+        "email_enabled": bool((w.source or {}).get("email_enabled")),
+        "allowed_senders": (w.source or {}).get("allowed_senders") or [],
+        "email_address": _email_address(w),
     }
+
+
+def _email_address(w: Workflow) -> str | None:
+    from app.inbox.imap import config_from_env
+    from app.inbox.mail import workflow_address
+
+    cfg = config_from_env()
+    tag = (w.source or {}).get("email_tag")
+    if cfg is None or not tag:
+        return None
+    return workflow_address(cfg.mailbox, tag)
 
 
 async def _sheet_or_404(sheet_id: UUID, user: User, db: AsyncSession) -> Sheet:
@@ -156,8 +171,18 @@ async def delete_workflow(
         ).scalars().all()
         await purge_sheets(db, list(staging))
     await db.execute(sa_delete(WorkflowRun).where(WorkflowRun.workflow_id == w.id))
+    # Its received mail, and the attachment files stored with each message.
+    from app.db.cleanup import release_base_file
+    from app.db.models import InboundMessage
+    mail = (
+        await db.execute(select(InboundMessage).where(InboundMessage.workflow_id == w.id))
+    ).scalars().all()
+    files = [a.get("url") for m in mail for a in (m.attachments or []) if a.get("url")]
+    await db.execute(sa_delete(InboundMessage).where(InboundMessage.workflow_id == w.id))
     await db.delete(w)
     await db.commit()
+    for url in files:
+        release_base_file(url)
     return {"deleted": True}
 
 
@@ -176,6 +201,10 @@ class PipelineBody(BaseModel):
     # Free text about the documents this workflow receives ("Amount is the
     # grand total including GST"). Only used when a PDF or image is read.
     instructions: str | None = None
+    # Email intake: on/off, and who may send to the workflow's address
+    # (exact addresses, or "@company.com" for anyone there).
+    email_enabled: bool | None = None
+    allowed_senders: list[str] | None = None
 
 
 def _clean_steps(steps: list[dict]) -> list[dict]:
@@ -225,6 +254,21 @@ async def _apply_pipeline_body(
         w.auto_land = body.auto_land
     if body.instructions is not None:
         w.source = {**(w.source or {}), "instructions": body.instructions.strip()}
+    if body.allowed_senders is not None:
+        cleaned = []
+        for s in body.allowed_senders:
+            s = s.strip().lower()
+            if s and ("@" in s) and s not in cleaned:
+                cleaned.append(s)
+        w.source = {**(w.source or {}), "allowed_senders": cleaned}
+    if body.email_enabled is not None:
+        src = dict(w.source or {})
+        src["email_enabled"] = body.email_enabled
+        if body.email_enabled and not src.get("email_tag"):
+            # Short, unguessable enough to keep strangers from stumbling on it,
+            # and valid in the local part of an address.
+            src["email_tag"] = "wf-" + uuid4().hex[:6]
+        w.source = src
 
 
 @router.post("/pipeline")

@@ -28,6 +28,12 @@ import {
   uploadSheet,
   updateWorkflow,
   workflowError,
+  allowSender,
+  checkInbox,
+  inboxStatus,
+  processAttachment,
+  workflowInbox,
+  type InboundMessage,
   type PipelineInput,
   type Workflow,
   type WorkflowRule,
@@ -67,10 +73,14 @@ interface Draft {
   stepsFromSheetId: string;
   autoLand: boolean;
   instructions: string;
+  emailEnabled: boolean;
+  allowedSenders: string; // one per line
 }
 
 const emptyDraft = (): Draft => ({
   instructions: '',
+  emailEnabled: false,
+  allowedSenders: '',
   name: '',
   targetSheetId: '',
   mapping: {},
@@ -91,6 +101,8 @@ const draftFrom = (w: Workflow): Draft => {
     stepsFromSheetId: '',
     autoLand: w.auto_land,
     instructions: w.instructions ?? '',
+    emailEnabled: w.email_enabled,
+    allowedSenders: (w.allowed_senders ?? []).join('\n'),
   };
 };
 
@@ -113,6 +125,11 @@ const inputFrom = (d: Draft, existing?: Workflow): PipelineInput => {
     targets: [first, ...(existing?.targets.slice(1) ?? [])],
     auto_land: d.autoLand,
     instructions: d.instructions,
+    email_enabled: d.emailEnabled,
+    allowed_senders: d.allowedSenders
+      .split(/[\n,;]+/)
+      .map((x) => x.trim())
+      .filter(Boolean),
   };
   if (d.stepsFromSheetId) body.steps_from_sheet_id = d.stepsFromSheetId;
   return body;
@@ -133,6 +150,8 @@ const SetupForm = ({
   stepCount,
   incomingColumns,
   sampleSheetId,
+  emailAddress,
+  mailboxConfigured,
 }: {
   draft: Draft;
   setDraft: (d: Draft) => void;
@@ -143,6 +162,10 @@ const SetupForm = ({
   incomingColumns?: string[];
   /** The last staged file, whose rows show how dates and numbers are written. */
   sampleSheetId?: string | null;
+  /** This workflow's address, once email is on and saved. */
+  emailAddress?: string | null;
+  /** Whether the server has a mailbox to read from at all. */
+  mailboxConfigured?: boolean;
 }) => {
   const [ruleText, setRuleText] = useState('');
   const [writingRule, setWritingRule] = useState(false);
@@ -494,6 +517,42 @@ const SetupForm = ({
         </span>
       </label>
 
+      <div className="flex flex-col gap-1.5">
+        <label className="flex items-start gap-2">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={draft.emailEnabled}
+            onChange={(e) => setDraft({ ...draft, emailEnabled: e.target.checked })}
+          />
+          <span className="text-[12px] text-text-secondary">
+            Receive files by email
+            <span className="block text-[11px] text-text-muted">
+              {!mailboxConfigured
+                ? 'No mailbox is set up on the server yet (INBOX_IMAP_USER / INBOX_IMAP_PASSWORD in backend/.env), so no mail will arrive.'
+                : emailAddress
+                  ? `Attachments sent to ${emailAddress} come here.`
+                  : 'The workflow gets its own address when you save.'}
+            </span>
+          </span>
+        </label>
+        {draft.emailEnabled && (
+          <label className="flex flex-col gap-1 ml-6">
+            <span className="text-[12px] text-text-secondary">Who may send</span>
+            <textarea
+              className={`${input} min-h-[56px] font-mono text-[11.5px]`}
+              value={draft.allowedSenders}
+              onChange={(e) => setDraft({ ...draft, allowedSenders: e.target.value })}
+              placeholder={'orders@supplier.com\n@another-supplier.com'}
+            />
+            <span className="text-[11px] text-text-muted">
+              One per line. <code>@company.com</code> allows anyone there. Your own address is
+              always allowed, so forwarding works. Mail from anyone else is held, not lost.
+            </span>
+          </label>
+        )}
+      </div>
+
       <label className="flex items-start gap-2">
         <input
           type="checkbox"
@@ -508,6 +567,151 @@ const SetupForm = ({
           </span>
         </span>
       </label>
+    </div>
+  );
+};
+
+// ── Email received by a workflow ─────────────────────────────────────────────
+
+const OUTCOME: Record<string, { label: string; cls: string }> = {
+  run: { label: 'Read', cls: 'text-accent-green-text' },
+  skipped: { label: 'Skipped', cls: 'text-text-secondary' },
+  unsure: { label: 'Needs you', cls: 'text-[#8A5C00]' },
+  duplicate: { label: 'Already sent', cls: 'text-text-secondary' },
+  ignored: { label: 'Ignored', cls: 'text-text-muted' },
+  failed: { label: 'Could not read', cls: 'text-[#8A2020]' },
+  pending: { label: 'Waiting', cls: 'text-text-muted' },
+};
+
+const InboxPanel = ({
+  workflow,
+  configured,
+  onRunsChanged,
+}: {
+  workflow: Workflow;
+  configured: boolean;
+  onRunsChanged: () => void;
+}) => {
+  const [messages, setMessages] = useState<InboundMessage[]>([]);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+
+  const load = useCallback(
+    () => workflowInbox(workflow.id).then(setMessages).catch((e) => setError(workflowError(e))),
+    [workflow.id]
+  );
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const act = async (key: string, fn: () => Promise<unknown>) => {
+    setBusy(key);
+    setError(null);
+    setNote(null);
+    try {
+      await fn();
+      await load();
+      onRunsChanged();
+    } catch (e) {
+      setError(workflowError(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const checkNow = () =>
+    act('check', async () => {
+      const r = await checkInbox();
+      setNote(r.fetched ? `${r.fetched} new email(s) read.` : 'No new email for any workflow.');
+    });
+
+  return (
+    <div className="mt-6">
+      <div className="flex items-center gap-2 mb-2">
+        <h3 className="text-[12px] text-text-secondary flex-1">
+          Email{' '}
+          {workflow.email_address && (
+            <span className="text-text-muted">
+              · send to{' '}
+              <span className="font-mono text-text-primary select-all">{workflow.email_address}</span>
+            </span>
+          )}
+        </h3>
+        {configured && (
+          <button className={btn} disabled={busy !== null} onClick={checkNow}>
+            {busy === 'check' ? 'Checking…' : 'Check inbox now'}
+          </button>
+        )}
+      </div>
+      {note && <div className="text-[11.5px] text-text-muted mb-2">{note}</div>}
+      {error && <div className="text-[12px] text-red-700 mb-2">{error}</div>}
+      {messages.length === 0 ? (
+        <div className="text-[12px] text-text-muted">No email received yet.</div>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {messages.map((m) => (
+            <div key={m.id} className="border border-border rounded-xl px-4 py-3">
+              <div className="flex items-baseline gap-2">
+                <span className="text-[12.5px] text-text-primary font-medium truncate flex-1">
+                  {m.subject || '(no subject)'}
+                </span>
+                <span className="text-[11px] text-text-muted whitespace-nowrap">
+                  {m.received_at ? new Date(`${m.received_at}Z`).toLocaleString() : ''}
+                </span>
+              </div>
+              <div className="text-[11.5px] text-text-secondary">from {m.from_addr}</div>
+              {m.status === 'unknown_sender' && (
+                <div className="mt-2 flex items-center gap-2 text-[12px] text-[#8A5C00] bg-[#FEF3DE] rounded-md px-3 py-2">
+                  <span className="flex-1">
+                    Held: {m.from_addr} is not on the list of senders. Nothing was read.
+                  </span>
+                  <button
+                    className={btn}
+                    disabled={busy !== null}
+                    onClick={() => act(`allow-${m.id}`, () => allowSender(m.id))}
+                  >
+                    {busy === `allow-${m.id}` ? 'Reading…' : 'Allow this sender and read it'}
+                  </button>
+                </div>
+              )}
+              {m.status === 'no_attachments' && (
+                <div className="text-[11.5px] text-text-muted mt-1">No attachments to read.</div>
+              )}
+              {m.status !== 'unknown_sender' && m.attachments.length > 0 && (
+                <div className="mt-2 flex flex-col gap-1">
+                  {m.attachments.map((a) => {
+                    const o = OUTCOME[a.outcome] ?? OUTCOME.pending;
+                    const canForce = ['skipped', 'unsure', 'failed', 'duplicate'].includes(a.outcome);
+                    return (
+                      <div key={a.index} className="flex items-center gap-2 text-[11.5px]">
+                        <span className="text-text-primary truncate max-w-[40%]" title={a.filename}>
+                          {a.filename}
+                        </span>
+                        <span className={`font-medium ${o.cls}`}>{o.label}</span>
+                        <span className="text-text-muted truncate flex-1" title={a.reason}>
+                          {a.reason}
+                        </span>
+                        {canForce && (
+                          <button
+                            className="text-[11px] text-text-secondary hover:text-text-primary underline whitespace-nowrap"
+                            disabled={busy !== null}
+                            onClick={() =>
+                              act(`p-${m.id}-${a.index}`, () => processAttachment(m.id, a.index))
+                            }
+                          >
+                            {busy === `p-${m.id}-${a.index}` ? 'Reading…' : 'Read it anyway'}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 };
@@ -758,6 +962,7 @@ export const WorkflowsPage = () => {
   const [uploading, setUploading] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const [mailboxConfigured, setMailboxConfigured] = useState(false);
 
   const sheets: SheetOption[] = useMemo(
     () =>
@@ -782,7 +987,15 @@ export const WorkflowsPage = () => {
   useEffect(() => {
     refresh();
     fetchProjects();
+    inboxStatus()
+      .then((s) => setMailboxConfigured(s.configured))
+      .catch(() => setMailboxConfigured(false));
   }, [refresh, fetchProjects]);
+
+  const reloadRuns = () => {
+    if (selected) listRuns(selected.id).then(setRuns).catch(() => undefined);
+    refresh();
+  };
 
   const selectedId = selected?.id;
   const selectedKind = selected?.kind;
@@ -939,7 +1152,13 @@ export const WorkflowsPage = () => {
                 A workflow takes a file, cleans and checks it, and adds its rows to a sheet in
                 that sheet's columns.
               </p>
-              <SetupForm draft={draft} setDraft={setDraft} sheets={sheets} stepCount={0} />
+              <SetupForm
+                draft={draft}
+                setDraft={setDraft}
+                sheets={sheets}
+                stepCount={0}
+                mailboxConfigured={mailboxConfigured}
+              />
               <div className="flex gap-2 mt-6">
                 <button
                   className={btnPrimary}
@@ -992,6 +1211,7 @@ export const WorkflowsPage = () => {
                       ? ` · duplicates checked on ${selected.targets[0].dedupe_key.join(' + ')}`
                       : ' · no duplicate check'}
                     {selected.auto_land ? ' · adds rows without asking' : ''}
+                    {selected.email_enabled ? ' · receives email' : ''}
                   </p>
                 </div>
                 <button
@@ -1014,6 +1234,8 @@ export const WorkflowsPage = () => {
                     stepCount={selected.step_count}
                     incomingColumns={runs[0]?.report?.incoming_columns}
                     sampleSheetId={runs[0]?.staging_sheet_id}
+                    emailAddress={selected.email_address}
+                    mailboxConfigured={mailboxConfigured}
                   />
                   <div className="flex gap-2 mt-5">
                     <button
@@ -1064,6 +1286,14 @@ export const WorkflowsPage = () => {
                       onChange={(e) => send(e.target.files?.[0])}
                     />
                   </div>
+
+                  {selected.email_enabled && (
+                    <InboxPanel
+                      workflow={selected}
+                      configured={mailboxConfigured}
+                      onRunsChanged={reloadRuns}
+                    />
+                  )}
 
                   <h3 className="text-[12px] text-text-secondary mt-7 mb-2">Files sent to this workflow</h3>
                   {runs.length === 0 ? (

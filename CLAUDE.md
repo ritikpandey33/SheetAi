@@ -19,15 +19,16 @@ file, talk to it in plain English, get clean, queryable data back at any scale. 
 > export), `2026-10-01-01` is a dead-code cleanup.
 > **Current work: pipeline workflows** — a file arrives, is cleaned and checked, and lands in a
 > target sheet in the target's format. Plan: `docs/plans/2026-10-01-workflows-pipeline.md`.
-> Built: the run engine, the Workflows page at `/workflows`, PDF/image sources and
-> plain-English rules; start from
-> [`docs/work_progress/2026-10-02-pdf-sources-and-english-rules.md`](docs/work_progress/2026-10-02-pdf-sources-and-english-rules.md).
-> Next is email intake (local dev: poll a Gmail inbox over IMAP).
+> Built (branch `workflows-pipeline`): the run engine, the Workflows page at `/workflows`,
+> PDF/image sources, plain-English rules, email intake; start from
+> [`docs/work_progress/2026-10-02-email-intake.md`](docs/work_progress/2026-10-02-email-intake.md).
+> Email needs `INBOX_IMAP_USER` / `INBOX_IMAP_PASSWORD` in `backend/.env` and has not yet read
+> a real inbox.
 > **State of the code:** every sheet is a Parquet base file + delta log; the AI reads and writes
 > through `run_sql` (D22); the agentic layer is built on **pydantic-ai** (`app/ai/agent.py`),
-> not LangChain; formatting is stored as rules. The DB is at migration `c5d7a1e3f820`.
-> **Never verified in a browser:** PDF runs and English rules on the Workflows page (CSV runs
-> were confirmed by the user), drag-and-drop attachments, the `@` menu, the chat layout
+> not LangChain; formatting is stored as rules. The DB is at migration `d9a2c4e6b175`.
+> **Never verified in a browser:** the Email panel and email settings on the Workflows page
+> (CSV runs, PDF runs and English rules were confirmed by the user), drag-and-drop attachments, the `@` menu, the chat layout
 > work of 2026-08-29.
 
 ## Keep the docs current — standing rule (don't wait to be asked)

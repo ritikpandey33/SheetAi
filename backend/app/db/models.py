@@ -266,3 +266,39 @@ class WorkflowRun(Base):
     error = Column(String, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     finished_at = Column(DateTime, nullable=True)
+    # Set when the file arrived as an email attachment. Provenance only.
+    inbound_message_id = Column(UUID(as_uuid=True), nullable=True)
+
+
+class InboundMessage(Base):
+    """An email that arrived at a workflow's address, kept BEFORE anything is
+    done with it.
+
+    Every message is recorded — including one from a sender nobody allowed,
+    or one with nothing usable attached — because "the email never showed up"
+    is otherwise impossible to answer. Each attachment's bytes are stored too,
+    so one that was held or skipped can be processed later without asking the
+    sender to send it again.
+    """
+    __tablename__ = "inbound_messages"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), index=True, nullable=True)
+    # Provenance, not a foreign key: deleting a workflow deletes its messages
+    # explicitly (api/workflows.py), and an unknown address has no workflow.
+    workflow_id = Column(UUID(as_uuid=True), index=True, nullable=True)
+    # The email's own Message-ID. Unique, so polling the same message twice
+    # (a crash between processing and marking it read) cannot run it twice.
+    message_id = Column(String, nullable=False, unique=True)
+    from_addr = Column(String, nullable=True)
+    to_addr = Column(String, nullable=True)
+    subject = Column(String, nullable=True)
+    body_text = Column(String, nullable=True)
+    received_at = Column(DateTime, nullable=True)
+    # processed | unknown_sender | no_workflow | no_attachments | failed
+    status = Column(String, nullable=False)
+    # [{index, filename, content_type, size, sha256, url, outcome, reason, run_id}]
+    #   outcome: run | skipped | unsure | duplicate | ignored | failed
+    attachments = Column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    error = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)

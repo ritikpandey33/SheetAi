@@ -45,6 +45,10 @@ export interface Workflow {
   auto_land: boolean;
   /** What the user told the workflow about the documents it receives. */
   instructions: string;
+  email_enabled: boolean;
+  allowed_senders: string[];
+  /** The workflow's own address; null when no mailbox is configured. */
+  email_address: string | null;
 }
 
 export interface PreflightStep {
@@ -108,6 +112,8 @@ export interface PipelineInput {
   targets?: WorkflowTarget[];
   auto_land?: boolean;
   instructions?: string;
+  email_enabled?: boolean;
+  allowed_senders?: string[];
 }
 
 /** Plain English -> the stored condition a run checks. The model writes it
@@ -253,3 +259,47 @@ export const uploadSheet = async (projectId: string, file: File): Promise<string
     })
   ).data.sheet_id;
 };
+
+// ── Email intake ─────────────────────────────────────────────────────────────
+
+export type AttachmentOutcome =
+  | 'pending' | 'run' | 'skipped' | 'unsure' | 'duplicate' | 'ignored' | 'failed';
+
+export interface InboundAttachment {
+  index: number;
+  filename: string;
+  content_type: string;
+  size: number;
+  outcome: AttachmentOutcome;
+  reason: string;
+  run_id?: string;
+  run_status?: RunStatus;
+}
+
+/** processed | unknown_sender | no_workflow | no_attachments | failed */
+export interface InboundMessage {
+  id: string;
+  from_addr: string;
+  to_addr: string;
+  subject: string;
+  body_preview: string;
+  received_at: string | null;
+  status: string;
+  error: string | null;
+  attachments: InboundAttachment[];
+}
+
+export const inboxStatus = async (): Promise<{ configured: boolean; mailbox: string | null }> =>
+  (await api.get('/api/inbox/status')).data;
+
+export const checkInbox = async (): Promise<{ configured: boolean; fetched: number }> =>
+  (await api.post('/api/inbox/check')).data;
+
+export const workflowInbox = async (workflowId: string): Promise<InboundMessage[]> =>
+  (await api.get(`/api/workflows/${workflowId}/inbox`)).data.messages ?? [];
+
+export const allowSender = async (messageId: string): Promise<InboundMessage> =>
+  (await api.post(`/api/inbox/messages/${messageId}/allow-sender`)).data;
+
+export const processAttachment = async (messageId: string, index: number): Promise<InboundMessage> =>
+  (await api.post(`/api/inbox/messages/${messageId}/attachments/${index}/process`)).data;
