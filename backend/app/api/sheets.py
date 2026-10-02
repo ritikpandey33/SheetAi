@@ -185,7 +185,14 @@ async def sheet_undo(
     reverted = await revert_last_batch(db, sheet.id)
     if reverted is None:
         raise HTTPException(status_code=400, detail="Nothing to undo")
+    if reverted.get("files"):
+        # The batch was a workflow run landing its rows. The run must stop
+        # claiming they are in this sheet, and its Parquet has no reader left.
+        from app.api.workflow_runs import note_batch_reverted
+        await note_batch_reverted(db, current_user.id, reverted["batch_id"])
     await db.commit()
+    for url in reverted.get("files", []):
+        release_base_file(url)
     return {"undone": True, "summary": reverted.get("summary")}
 
 

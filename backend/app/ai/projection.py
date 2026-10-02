@@ -522,6 +522,26 @@ def _apply_deltas(con: duckdb.DuckDBPyConnection, table: str, deltas: list[dict]
             name = p.get("name")
             if name:
                 con.execute(f'ALTER TABLE "{table}" ADD COLUMN "{name.replace(chr(34), chr(34) * 2)}" VARCHAR')
+        elif op == "insert_file":
+            # A workflow run landing its rows. The rows live in their own
+            # Parquet, already in THIS table's columns with `__rowid` assigned
+            # at land time — so the delta stays a few bytes however many rows
+            # arrived, which an `insert` op (every value inline in JSONB) does
+            # not. A missing file raises on purpose: skipping it would hand
+            # back a sheet that has silently lost a whole delivery.
+            url = p.get("url")
+            if url:
+                path = get_base_file_store().readable_path(url)
+                names = [
+                    r[0] for r in con.execute(
+                        f"DESCRIBE SELECT * FROM read_parquet({_lit(path)})"
+                    ).fetchall()
+                ]
+                collist = ", ".join(f'"{c.replace(chr(34), chr(34) * 2)}"' for c in names)
+                con.execute(
+                    f'INSERT INTO "{table}" ({collist}) '
+                    f"SELECT {collist} FROM read_parquet({_lit(path)})"
+                )
         elif op == "sql":
             # A model-written UPDATE/DELETE/INSERT, stored VERBATIM. Same
             # principle as `transform` — the delta is the recipe, not the
@@ -799,6 +819,10 @@ def _advance_base(
     oldest = min(int(d.get("seq", 0)) for d in pending)
     if oldest > have + 1:
         return None                      # gap — the list doesn't bridge it
+    if any(d.get("op") == "insert_file" for d in pending):
+        # A landed run is read from its Parquet, and this connection was locked
+        # out of the filesystem when it was built. Rebuild instead.
+        return None
 
     stale = _stale_profile_headers(pending)
     renames = _rename_map(pending)

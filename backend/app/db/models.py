@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import Column, String, DateTime, ForeignKey, Integer, JSON, text
+from sqlalchemy import Boolean, Column, String, DateTime, ForeignKey, Integer, JSON, text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from .session import Base
@@ -79,6 +79,12 @@ class Sheet(Base):
     # instead of the values it produces.
     format_rules = Column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
 
+    # A workflow run's STAGING sheet: the incoming file, held as an ordinary
+    # sheet so cleaning, checking and undo need no second engine. Hidden from
+    # the project's sheet list, but openable by id — it is where the user fixes
+    # the rows a rule held back.
+    hidden = Column(Boolean, nullable=False, server_default=text("false"))
+
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -134,11 +140,13 @@ class SheetDelta(Base):
     seq = Column(Integer, nullable=False)
     # Groups deltas from one operation; undo operates on a batch.
     batch_id = Column(UUID(as_uuid=True), nullable=False)
-    op = Column(String, nullable=False)  # update | delete | insert
+    op = Column(String, nullable=False)  # update | delete | insert | sql | insert_file | ...
     # Forward change only (base is immutable, so no "before" needed):
     #   delete: {"rowids": [..]}
     #   update: {"column": <raw base col>, "rowids": [..], "values": [..]}
     #   insert: {"columns": [..], "rows": [[rowid, ..], ..]}
+    #   sql: {"sql": <one UPDATE/DELETE/INSERT/ALTER on base_raw>}
+    #   insert_file: {"url": <Parquet of rows in this sheet's columns>, "rows": n}
     payload = Column(JSONB, nullable=False)
     # Human-readable, shown to the user (e.g. "Set Priority = 'X' on 4,000 rows").
     summary = Column(String, nullable=True)
@@ -196,6 +204,11 @@ class Workflow(Base):
     Not linked to the sheet it came from by foreign key on purpose — deleting
     the sheet you built a workflow from must not delete the workflow. The
     source id is kept for provenance only.
+
+    Two kinds share this table. `replay` is the original: the steps, run on a
+    sheet the user picks. `pipeline` adds what happens around them — a file
+    arrives, is staged, cleaned by the same steps, checked against `rules`, and
+    landed in the `targets` in their own column layout.
     """
     __tablename__ = "workflows"
 
@@ -209,5 +222,47 @@ class Workflow(Base):
     source_sheet_id = Column(UUID(as_uuid=True), nullable=True)
     source_sheet_name = Column(String, nullable=True)
     run_count = Column(Integer, nullable=False, server_default=text("0"))
+
+    kind = Column(String, nullable=False, server_default=text("'replay'"))  # replay | pipeline
+    # [{id, name, text, predicate_sql, severity: block|warn}]. `text` is what
+    # the user asked for; `predicate_sql` is what runs, with no model in the loop.
+    rules = Column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    # [{sheet_id, mapping: {target col: SQL over `staging s`}, route_where,
+    #   dedupe_key: [target cols]}]
+    targets = Column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    # False = every run waits for the user to look at the counts and land it.
+    auto_land = Column(Boolean, nullable=False, server_default=text("false"))
+    # What the workflow is told about the files it receives. Today
+    # {instructions}: free text handed to the model when a DOCUMENT (PDF,
+    # image) has to be read into the target's columns.
+    source = Column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class WorkflowRun(Base):
+    """One file going through a pipeline workflow.
+
+    `staging_sheet_id` is provenance, not a foreign key, for the same reason as
+    `Workflow.source_sheet_id`: the staging sheet lives in a project and is
+    purged with it, and that must not be blocked by, or cascade into, the run's
+    history.
+    """
+    __tablename__ = "workflow_runs"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    workflow_id = Column(UUID(as_uuid=True), ForeignKey("workflows.id"), index=True, nullable=False)
+    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), index=True)
+    # staged -> ready -> landed | needs_review ; failed ; undone
+    status = Column(String, nullable=False)
+    source_filename = Column(String, nullable=True)
+    staging_sheet_id = Column(UUID(as_uuid=True), nullable=True)
+    # Measured, never estimated: rows in, per-step counts, per-rule failures,
+    # and per target what was routed / held / skipped as duplicate / landed.
+    report = Column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    # [{sheet_id, batch_id, url, rows}] — what undo has to take back.
+    landed = Column(JSONB, nullable=False, server_default=text("'[]'::jsonb"))
+    error = Column(String, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    finished_at = Column(DateTime, nullable=True)

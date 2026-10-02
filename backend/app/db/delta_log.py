@@ -97,6 +97,13 @@ async def last_batch(db: AsyncSession, sheet_id: uuid.UUID) -> Optional[dict]:
         "batch_id": str(newest.batch_id),
         "summary": newest.summary,
         "count": len(deltas),
+        # Parquet files this batch's `insert_file` deltas point at. Once the
+        # batch is reverted nothing references them, so the caller releases
+        # them — AFTER it commits, never before.
+        "files": [
+            (d.payload or {}).get("url") for d in deltas
+            if d.op == "insert_file" and (d.payload or {}).get("url")
+        ],
     }
 
 

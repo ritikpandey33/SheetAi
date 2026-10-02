@@ -41,6 +41,7 @@ from app.db.models import (
     Sheet,
     SheetAttachment,
     SheetDelta,
+    WorkflowRun,
 )
 from app.files import base_reader
 from app.files.base_store import get_base_file_store
@@ -112,6 +113,26 @@ async def purge_sheets(db: AsyncSession, sheets: list[Sheet]) -> None:
         )
     ).scalars().all()
 
+    # A landed workflow run keeps its rows in a Parquet of its own, referenced
+    # only from an `insert_file` delta — so, like attachments, the deltas have
+    # to be read before they are deleted or those files leak for good.
+    landing_urls = [
+        (payload or {}).get("url")
+        for payload in (
+            await db.execute(
+                select(SheetDelta.payload).where(
+                    SheetDelta.sheet_id.in_(sheet_ids),
+                    SheetDelta.op == "insert_file",
+                )
+            )
+        ).scalars().all()
+    ]
+
+    # A run whose staging sheet is going has nothing left to land or review.
+    await db.execute(
+        delete(WorkflowRun).where(WorkflowRun.staging_sheet_id.in_(sheet_ids))
+    )
+
     await db.execute(delete(SheetDelta).where(SheetDelta.sheet_id.in_(sheet_ids)))
     await db.execute(delete(Export).where(Export.sheet_id.in_(sheet_ids)))
     await db.execute(
@@ -121,6 +142,8 @@ async def purge_sheets(db: AsyncSession, sheets: list[Sheet]) -> None:
 
     for a in attachments:
         release_base_file(a.base_file_url)
+    for url in landing_urls:
+        release_base_file(url)
     for sheet in sheets:
         release_base_file(sheet.base_file_url)
 

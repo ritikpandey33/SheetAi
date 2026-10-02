@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from uuid import UUID
 from datetime import datetime
 from typing import List, Optional
@@ -44,6 +44,13 @@ class ProjectResponse(BaseModel):
     updated_at: datetime
     sheets: List[SheetSummary] = []
     files: List[FileSummary] = []
-    
+
+    @field_validator("sheets", mode="before")
+    @classmethod
+    def _drop_staging_sheets(cls, v):
+        # A workflow run's staging sheet lives in the project so it is purged
+        # with it, but it is not something the user created or should browse to.
+        return [s for s in (v or []) if not getattr(s, "hidden", False)]
+
     class Config:
         from_attributes = True

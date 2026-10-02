@@ -54,6 +54,12 @@ app.include_router(chat_router, prefix="/api/chat", tags=["Chat"])
 from app.api.workflows import router as workflows_router
 app.include_router(workflows_router, prefix="/api/workflows", tags=["Workflows"])
 
+# Pipeline runs: a file through a workflow. Two routers because a run is
+# started under its workflow but then lives on its own.
+from app.api.workflow_runs import router as runs_router, workflow_router as workflow_runs_router
+app.include_router(workflow_runs_router, prefix="/api/workflows", tags=["Workflows"])
+app.include_router(runs_router, prefix="/api/workflow-runs", tags=["Workflows"])
+
 
 @app.get("/health")
 async def health_check():
