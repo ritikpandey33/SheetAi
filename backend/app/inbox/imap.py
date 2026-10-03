@@ -4,10 +4,10 @@ Pulling workflow mail out of one IMAP mailbox.
 Blocking (imaplib); callers run it in a thread.
 
 The mailbox is the user's own. This module must not disturb any mail that is
-not addressed to a workflow, so it peeks at headers first, fetches only
-`+tag` messages in full, and marks only those as read — and only after they
-have been recorded, so a crash in between means the message is fetched again,
-where the unique Message-ID makes the second pass a no-op.
+not addressed to a workflow: it searches for each workflow's exact address,
+fetches only those messages (without marking them read), and marks them read
+only after they have been recorded — so a crash in between means the message
+is fetched again, where the unique Message-ID makes the second pass a no-op.
 """
 from __future__ import annotations
 
@@ -16,9 +16,6 @@ import os
 from dataclasses import dataclass
 from typing import Optional
 
-from app.inbox.mail import parse_message, tag_for
-
-_HEADERS = "BODY.PEEK[HEADER.FIELDS (TO CC DELIVERED-TO X-ORIGINAL-TO)]"
 
 
 @dataclass
@@ -52,24 +49,42 @@ def _connect(cfg: ImapConfig) -> imaplib.IMAP4_SSL:
     return con
 
 
-def fetch_workflow_mail(cfg: ImapConfig, limit: int = 50) -> list[tuple[bytes, bytes]]:
-    """Unread messages sent to a `+tag` address: [(uid, raw message)]."""
+def _search(con: imaplib.IMAP4_SSL, address: str) -> list[bytes]:
+    """UIDs of unread mail sent to one workflow address, found BY THE SERVER.
+
+    A real mailbox can hold thousands of unread messages (the first one tried
+    had 12,232). Reading their headers one by one to find ours took minutes
+    per poll, so the server is asked directly: Gmail's own search where it is
+    available (it matches the exact plus address in To and Delivered-To),
+    plain IMAP `TO` elsewhere.
+    """
+    if "X-GM-EXT-1" in (con.capabilities or ()):
+        query = f'{{to:{address} deliveredto:{address}}} is:unread'
+        typ, data = con.uid("SEARCH", "X-GM-RAW", f'"{query}"')
+    else:
+        typ, data = con.uid("SEARCH", None, "UNSEEN", "TO", f'"{address}"')
+    if typ != "OK" or not data or not data[0]:
+        return []
+    return data[0].split()
+
+
+def fetch_workflow_mail(
+    cfg: ImapConfig, addresses: list[str], limit: int = 50
+) -> list[tuple[bytes, bytes]]:
+    """Unread messages sent to any of these workflow addresses: [(uid, raw)]."""
+    if not addresses:
+        return []
     con = _connect(cfg)
     try:
-        typ, data = con.uid("SEARCH", None, "UNSEEN")
-        if typ != "OK" or not data or not data[0]:
-            return []
-        uids = data[0].split()[-500:]                   # newest, bounded
-        wanted: list[bytes] = []
-        for uid in uids:
-            typ, parts = con.uid("FETCH", uid, f"({_HEADERS})")
-            if typ != "OK" or not parts or not isinstance(parts[0], tuple):
-                continue
-            headers = parts[0][1]
-            if tag_for(cfg.mailbox, parse_message(headers + b"\r\n").to_addrs):
-                wanted.append(uid)
+        uids: list[bytes] = []
+        for address in addresses:
+            for uid in _search(con, address):
+                if uid not in uids:
+                    uids.append(uid)
         out: list[tuple[bytes, bytes]] = []
-        for uid in wanted[-limit:]:
+        for uid in sorted(uids, key=int)[-limit:]:
+            # PEEK: reading must not mark it read. Only a message that was
+            # recorded is marked, by mark_seen, afterwards.
             typ, parts = con.uid("FETCH", uid, "(BODY.PEEK[])")
             if typ == "OK" and parts and isinstance(parts[0], tuple):
                 out.append((uid, parts[0][1]))

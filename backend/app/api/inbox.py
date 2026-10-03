@@ -56,7 +56,8 @@ async def poll_once() -> dict:
     if cfg is None:
         return {"configured": False, "fetched": 0}
     async with _poll_lock:
-        messages = await asyncio.to_thread(imap.fetch_workflow_mail, cfg)
+        addresses = await _workflow_addresses(cfg.mailbox)
+        messages = await asyncio.to_thread(imap.fetch_workflow_mail, cfg, addresses)
         done = []
         for uid, raw in messages:
             try:
@@ -67,7 +68,23 @@ async def poll_once() -> dict:
                 # Left unread, so the next poll tries it again.
                 logger.exception("inbox: could not handle message uid=%s", uid)
         await asyncio.to_thread(imap.mark_seen, cfg, done)
-        return {"configured": True, "fetched": len(messages), "handled": len(done)}
+        return {"configured": True, "watching": len(addresses),
+                "fetched": len(messages), "handled": len(done)}
+
+
+async def _workflow_addresses(mailbox: str) -> list[str]:
+    """The address of every workflow with email turned on."""
+    from app.inbox.mail import workflow_address
+
+    async with AsyncSessionLocal() as db:
+        rows = (
+            await db.execute(select(Workflow.source).where(Workflow.kind == "pipeline"))
+        ).scalars().all()
+    return [
+        workflow_address(mailbox, s["email_tag"])
+        for s in rows
+        if (s or {}).get("email_enabled") and (s or {}).get("email_tag")
+    ]
 
 
 async def poll_forever() -> None:
