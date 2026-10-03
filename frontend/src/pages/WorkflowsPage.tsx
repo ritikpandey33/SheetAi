@@ -822,9 +822,13 @@ const RunCard = ({
   return (
     <div className="border border-border rounded-xl px-4 py-3">
       <div className="flex items-center gap-2">
-        <span className="text-[13px] font-medium text-text-primary truncate flex-1">
+        <button
+          onClick={() => navigate(`/workflows/${run.workflow_id}/runs/${run.id}`)}
+          className="text-[13px] font-medium text-text-primary truncate flex-1 text-left hover:text-brand-text hover:underline"
+          title="Open this file's page: every row, and what was held and why"
+        >
           {run.source_filename ?? 'file'}
-        </span>
+        </button>
         <span className={`text-[10.5px] font-medium px-2 py-0.5 rounded-[20px] ${status.cls}`}>
           {status.label}
         </span>
@@ -1312,7 +1316,7 @@ export const WorkflowsPage = () => {
                         {when(r.created_at)}
                       </div>
                     </div>
-                    <button className={btn} onClick={() => navigate(`/workflows/${r.workflow_id}`)}>
+                    <button className={btn} onClick={() => navigate(`/workflows/${r.workflow_id}/runs/${r.id}`)}>
                       Review
                     </button>
                   </div>
@@ -1610,16 +1614,7 @@ export const WorkflowsPage = () => {
                         </button>
                         <button
                           className="h-10 px-4 rounded-lg border border-border bg-white text-[13px] text-text-secondary hover:bg-hover"
-                          onClick={() => {
-                            setTab('happened');
-                            setTimeout(
-                              () =>
-                                document
-                                  .getElementById(`run-${waitingRun.id}`)
-                                  ?.scrollIntoView({ behavior: 'smooth', block: 'center' }),
-                              50
-                            );
-                          }}
+                          onClick={() => navigate(`/workflows/${waitingRun.workflow_id}/runs/${waitingRun.id}`)}
                         >
                           Look at them first
                         </button>

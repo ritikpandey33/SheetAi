@@ -323,3 +323,80 @@ def test_a_missing_landing_file_fails_loudly(store, tmp_path, sheets):
     os.remove(store.readable_path(delta["payload"]["url"]))
     with pytest.raises(Exception):
         P.get_base_projection(sheets[0], [], "target", [delta])
+
+
+# ── Held-row decisions and the run page (2026-10-04) ─────────────────────────
+#
+# Staging rowids are 1-based in file order: INV-2=1, INV-3=2, INV-4=3 (held),
+# INV-3 again=4, blank key=5.
+
+from app.ai.pipeline import fix_value_sql, kept_sources, release_rows, run_detail  # noqa: E402
+
+TARGET = {"mapping": MAPPING, "dedupe_key": ["Invoice No"]}
+
+
+def test_a_held_row_names_the_rule_and_the_cell_it_read(sheets):
+    con = run_con(sheets)
+    check_rules(con, [{**RULE, "text": "amount must be above zero"}])
+    plan_landing(con, TARGET)
+    d = run_detail(con, TARGET, [{**RULE, "text": "amount must be above zero"}])
+    assert [h["values"]["Invoice No"] for h in d["held"]] == ["INV-4"]
+    failed = d["held"][0]["failed"]
+    assert failed[0]["text"] == "amount must be above zero"
+    assert failed[0]["columns"] == ["Amount"]          # staging "total" -> target "Amount"
+    # Plain copies can be edited; the trimmed Supplier column is computed.
+    assert d["editable"] == {"Invoice No": "inv", "Amount": "total"}
+    assert [r["values"]["Invoice No"] for r in d["duplicates"]] == ["INV-2", "INV-3"]
+
+
+def test_add_anyway_lets_a_held_row_through(sheets):
+    con = run_con(sheets)
+    check_rules(con, [RULE])
+    release_rows(con, [3])
+    plan = plan_landing(con, TARGET)
+    assert plan["held"] == 0
+    assert "INV-4" in [r[1] for r in landing_rows(con)[1]]
+
+
+def test_left_out_rows_are_neither_held_nor_added(sheets):
+    con = run_con(sheets)
+    check_rules(con, [RULE])
+    plan = plan_landing(con, TARGET, left_out=[3, 2])
+    # Leaving out the first INV-3 lets its repeat (row 4) through: it is no
+    # longer a duplicate of anything. Plus the blank-key row.
+    assert (plan["held"], plan["left_out"], plan["landing"]) == (0, 2, 2)
+    assert plan["routed"] == plan["held"] + plan["left_out"] + plan["duplicates"] + plan["landing"]
+
+
+def test_a_second_landing_adds_only_the_fixed_row(store, tmp_path, sheets):
+    # First landing: the two rows that passed. INV-4 is held.
+    con = run_con(sheets)
+    check_rules(con, [RULE])
+    plan_landing(con, TARGET)
+    first = kept_sources(con)
+    assert first == [2, 5]
+    delta = land(store, tmp_path, con)
+
+    # INV-4 is fixed, the run is measured again against the target as it now is.
+    fix = {"op": "sql", "payload": {"sql": fix_value_sql("total", 3, "75")}}
+    con = run_con(sheets, staging_deltas=[fix], target_deltas=[delta])
+    check_rules(con, [RULE])
+    plan = plan_landing(con, TARGET, already_added=first)
+    assert (plan["landing"], plan["already_added"], plan["held"]) == (1, 2, 0)
+    assert [r[1] for r in landing_rows(con)[1]] == ["INV-4"]
+
+
+def test_a_fix_is_an_ordinary_change_to_the_incoming_file(sheets):
+    fix = {"op": "sql", "payload": {"sql": fix_value_sql("total", 3, "75")}}
+    con = run_con(sheets, staging_deltas=[fix])
+    check_rules(con, [RULE])
+    plan = plan_landing(con, TARGET)
+    assert plan["held"] == 0
+    assert "INV-4" in [r[1] for r in landing_rows(con)[1]]
+
+
+def test_fix_value_sql_quotes_and_blanks():
+    assert fix_value_sql('we"ird', 7, "O'Brien") == (
+        'UPDATE base_raw SET "we""ird" = \'O\'\'Brien\' WHERE "__rowid" = 7'
+    )
+    assert fix_value_sql("x", 1, "  ").endswith("= NULL WHERE \"__rowid\" = 1")

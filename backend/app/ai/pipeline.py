@@ -33,8 +33,9 @@ with it.
 from __future__ import annotations
 
 import os
+import re
 import uuid
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 import duckdb
 
@@ -98,6 +99,9 @@ def open_run_connection(
 
         # Held rows accumulate here, one INSERT per blocking rule.
         con.execute(f"CREATE TABLE _blocked ({_q(ROWID)} BIGINT)")
+        # Every rule failure, blocking or not, per row - so a held row can say
+        # WHICH rule it broke, not just that something did.
+        con.execute(f"CREATE TABLE _rule_fail ({_q(ROWID)} BIGINT, rule_id VARCHAR)")
     except Exception:
         con.close()
         raise
@@ -166,6 +170,11 @@ def check_rules(con: duckdb.DuckDBPyConnection, rules: list[dict]) -> list[dict]
             count = int(con.execute(f"SELECT COUNT(*) FROM ({text}) f").fetchone()[0])
             if severity == "block" and count:
                 con.execute(f"INSERT INTO _blocked {text}")
+            if count and _has_table(con, "_rule_fail"):
+                con.execute(
+                    f"INSERT INTO _rule_fail SELECT f.{_q(ROWID)}, "
+                    f"{_lit(str(rule.get('id') or name))} FROM ({text}) f"
+                )
         except (UnsafeSQLError, duckdb.Error) as e:
             raise PipelineError(
                 f"Rule '{name}' cannot be checked on this file: {_first_line(e)}"
@@ -265,6 +274,25 @@ def count_failing(con: duckdb.DuckDBPyConnection, predicate: str) -> tuple[int, 
     return failing, total
 
 
+def _has_table(con: duckdb.DuckDBPyConnection, name: str) -> bool:
+    return bool(con.execute(
+        "SELECT COUNT(*) FROM duckdb_tables() WHERE table_name = ?", [name]
+    ).fetchone()[0])
+
+
+def release_rows(con: duckdb.DuckDBPyConnection, rowids: Iterable[int]) -> None:
+    """Rows the user chose to add although a rule held them ("add anyway").
+
+    Removed from `_blocked` only: the rule still ran and its failure is still
+    recorded in `_rule_fail`, so the row can show what it was let through for.
+    """
+    ids = [int(i) for i in rowids]
+    if ids:
+        con.execute(
+            f"DELETE FROM _blocked WHERE {_q(ROWID)} IN ({', '.join(map(str, ids))})"
+        )
+
+
 def blocked_count(con: duckdb.DuckDBPyConnection) -> int:
     return int(
         con.execute(f"SELECT COUNT(DISTINCT {_q(ROWID)}) FROM _blocked").fetchone()[0]
@@ -307,12 +335,19 @@ def _resolve_mapping(
     return resolved
 
 
-def plan_landing(con: duckdb.DuckDBPyConnection, target: dict) -> dict:
+def plan_landing(
+    con: duckdb.DuckDBPyConnection, target: dict,
+    left_out: Iterable[int] = (), already_added: Iterable[int] = (),
+) -> dict:
     """Build the exact rows that would land in `base_raw`, as table `_land`.
 
     Returns the measured counts. Nothing leaves the connection: `_land` is a
     temp table, read back by `landing_rows` only when the run is committed.
     Call `check_rules` first — rows in `_blocked` are excluded.
+
+    `left_out`: staging rows the user chose not to add. `already_added`: rows
+    an earlier landing of this run put in the target - a run lands again after
+    held rows are fixed, and must not add the first batch twice.
     """
     mapping = _resolve_mapping(con, target.get("mapping"))
     target_cols = table_columns(con, "base_raw")
@@ -334,8 +369,15 @@ def plan_landing(con: duckdb.DuckDBPyConnection, target: dict) -> dict:
     if route:
         candidates += f" WHERE ({route})"
 
-    for t in ("_cand", "_keep", "_land"):
+    for t in ("_cand", "_keep", "_land", "_skip"):
         con.execute(f"DROP TABLE IF EXISTS {t}")
+    con.execute("CREATE TEMP TABLE _skip (src BIGINT, why VARCHAR)")
+    for why, ids in (("left_out", left_out), ("already", already_added)):
+        ids = sorted({int(i) for i in ids})
+        if ids:
+            con.execute(
+                "INSERT INTO _skip SELECT unnest(?::BIGINT[]), ?", [ids, why]
+            )
     try:
         con.execute(f"CREATE TEMP TABLE _cand AS {validate_sql(candidates)}")
     except (UnsafeSQLError, duckdb.Error) as e:
@@ -344,11 +386,20 @@ def plan_landing(con: duckdb.DuckDBPyConnection, target: dict) -> dict:
         ) from e
 
     routed = int(con.execute("SELECT COUNT(*) FROM _cand").fetchone()[0])
+    skipped = {
+        why: int(n) for why, n in con.execute(
+            "SELECT why, COUNT(*) FROM _cand JOIN _skip ON _src = src GROUP BY why"
+        ).fetchall()
+    }
     held = int(con.execute(
-        f"SELECT COUNT(*) FROM _cand WHERE _src IN (SELECT {_q(ROWID)} FROM _blocked)"
+        f"SELECT COUNT(*) FROM _cand WHERE _src IN (SELECT {_q(ROWID)} FROM _blocked) "
+        "AND _src NOT IN (SELECT src FROM _skip)"
     ).fetchone()[0])
 
-    passing = f"SELECT * FROM _cand WHERE _src NOT IN (SELECT {_q(ROWID)} FROM _blocked)"
+    passing = (
+        f"SELECT * FROM _cand WHERE _src NOT IN (SELECT {_q(ROWID)} FROM _blocked) "
+        "AND _src NOT IN (SELECT src FROM _skip)"
+    )
     if key:
         # A row is a duplicate when its key already exists in the target, or
         # when an earlier row of this same file carries it. Blank and NULL are
@@ -377,14 +428,139 @@ def plan_landing(con: duckdb.DuckDBPyConnection, target: dict) -> dict:
         "FROM _keep"
     )
     landing = int(con.execute("SELECT COUNT(*) FROM _land").fetchone()[0])
+    left = skipped.get("left_out", 0)
+    already = skipped.get("already", 0)
     return {
         "routed": routed,
         "held": held,
-        "duplicates": routed - held - landing,
+        "left_out": left,
+        "already_added": already,
+        "duplicates": routed - held - left - already - landing,
         "landing": landing,
         "columns_filled": [c for c in target_cols if c in mapping],
         "columns_empty": [c for c in target_cols if c not in mapping],
     }
+
+
+def kept_sources(con: duckdb.DuckDBPyConnection) -> list[int]:
+    """The staging rows that `_land` was built from. Recorded on the run when
+    it lands, so a later landing of the same run skips them."""
+    return [int(r[0]) for r in con.execute("SELECT _src FROM _keep ORDER BY _src").fetchall()]
+
+
+_COLUMN_REF = re.compile(r's\."((?:[^"]|"")+)"')
+
+
+def _rule_columns(predicate: str) -> list[str]:
+    """The staging columns a rule reads, from its `s."Column"` references."""
+    seen: list[str] = []
+    for m in _COLUMN_REF.finditer(predicate or ""):
+        name = m.group(1).replace('""', '"')
+        if name not in seen:
+            seen.append(name)
+    return seen
+
+
+def run_detail(
+    con: duckdb.DuckDBPyConnection, target: dict, rules: list[dict],
+    *, limit: int = 200,
+) -> dict:
+    """What the user needs to decide about a run, after `plan_landing`.
+
+    Rows are shown in the TARGET's columns - the shape they will land in.
+    Each held row lists the rules it broke and which of its cells those rules
+    read, so the UI can point at the value instead of at the row.
+    """
+    target_cols = table_columns(con, "base_raw")
+    mapping = _resolve_mapping(con, target.get("mapping"))
+    # target column -> staging column, where the target column is a plain copy
+    # of one incoming column. Only those cells can be edited from the run page:
+    # an edit is written to the incoming file, and a computed column has no
+    # single cell there to write to.
+    plain = re.compile(r'^s\."((?:[^"]|"")+)"$')
+    source_of: dict[str, str] = {}
+    for col, expr in mapping.items():
+        m = plain.match(expr.strip())
+        if m:
+            source_of[col] = m.group(1).replace('""', '"')
+    target_of = {src.lower(): col for col, src in source_of.items()}
+
+    def rows(sql: str, params: Optional[list] = None) -> list[dict]:
+        cur = con.execute(sql, params or [])
+        names = [d[0] for d in cur.description]
+        return [dict(zip(names, r)) for r in cur.fetchall()]
+
+    def shaped(r: dict) -> dict:
+        return {"rowid": int(r["_src"]), "values": {c: r.get(c) for c in target_cols}}
+
+    by_id = {str(r.get("id") or r.get("name")): r for r in rules}
+    fails: dict[int, list[str]] = {}
+    for rid, rule_id in con.execute(
+        f"SELECT {_q(ROWID)}, rule_id FROM _rule_fail ORDER BY 1"
+    ).fetchall():
+        fails.setdefault(int(rid), []).append(rule_id)
+
+    def failed(src: int) -> list[dict]:
+        out = []
+        for rule_id in fails.get(src, []):
+            rule = by_id.get(rule_id, {})
+            cols = [
+                target_of[c.lower()] for c in _rule_columns(rule.get("predicate_sql", ""))
+                if c.lower() in target_of
+            ]
+            out.append({
+                "rule_id": rule_id,
+                "name": rule.get("name") or rule_id,
+                "text": rule.get("text") or rule.get("name") or "",
+                "severity": "warn" if rule.get("severity") == "warn" else "block",
+                "columns": cols,
+            })
+        return out
+
+    held = [
+        {**shaped(r), "failed": failed(int(r["_src"]))}
+        for r in rows(
+            f"SELECT * FROM _cand WHERE _src IN (SELECT {_q(ROWID)} FROM _blocked) "
+            f"AND _src NOT IN (SELECT src FROM _skip) ORDER BY _src LIMIT {int(limit)}"
+        )
+    ]
+    left_out = [
+        {**shaped(r), "failed": failed(int(r["_src"]))}
+        for r in rows(
+            "SELECT * FROM _cand WHERE _src IN (SELECT src FROM _skip WHERE why = 'left_out') "
+            f"ORDER BY _src LIMIT {int(limit)}"
+        )
+    ]
+    to_add = [
+        {**shaped(r), "failed": failed(int(r["_src"]))}
+        for r in rows(f"SELECT * FROM _keep ORDER BY _src LIMIT {int(limit)}")
+    ]
+    duplicates = [
+        shaped(r) for r in rows(
+            f"SELECT * FROM _cand WHERE _src NOT IN (SELECT {_q(ROWID)} FROM _blocked) "
+            "AND _src NOT IN (SELECT src FROM _skip) "
+            f"AND _src NOT IN (SELECT _src FROM _keep) ORDER BY _src LIMIT {int(limit)}"
+        )
+    ]
+    return {
+        "columns": target_cols,
+        "editable": source_of,
+        "to_add": to_add,
+        "held": held,
+        "left_out": left_out,
+        "duplicates": duplicates,
+        "dedupe_key": [c for c in (target.get("dedupe_key") or []) if c],
+    }
+
+
+def fix_value_sql(staging_column: str, rowid: int, value: Optional[str]) -> str:
+    """The change to the incoming file that a fixed cell is stored as.
+
+    Written against `base_raw`, the name a staging sheet's own changes are
+    replayed onto. A blank becomes NULL: that is what a blank cell is here.
+    """
+    v = "NULL" if value is None or str(value).strip() == "" else _lit(str(value))
+    return f"UPDATE base_raw SET {_q(staging_column)} = {v} WHERE {_q(ROWID)} = {int(rowid)}"
 
 
 def landing_rows(con: duckdb.DuckDBPyConnection) -> tuple[list[str], list[tuple]]:

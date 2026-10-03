@@ -343,3 +343,61 @@ export interface WorkflowsSummary {
 
 export const workflowsSummary = async (): Promise<WorkflowsSummary> =>
   (await api.get('/api/workflows/summary')).data;
+
+// ── One run, in full (the run page) ─────────────────────────────────────────
+
+export interface RunRow {
+  /** The row's id in the incoming file. */
+  rowid: number;
+  /** In the TARGET's columns — the shape it will land in. */
+  values: Record<string, string | null>;
+  /** Rules this row broke, and which of its cells each one read. */
+  failed?: {
+    rule_id: string;
+    name: string;
+    text: string;
+    severity: 'block' | 'warn';
+    columns: string[];
+  }[];
+}
+
+export interface RunDetail {
+  run: WorkflowRun;
+  workflow: { id: string; name: string; auto_land: boolean };
+  decisions: { add: number[]; exclude: number[] };
+  source:
+    | {
+        kind: 'email';
+        from: string | null;
+        subject: string | null;
+        received_at: string | null;
+        files: { run_id: string; filename: string | null; status: RunStatus; held: number; rows_in: number }[];
+      }
+    | { kind: 'upload'; received_at: string | null };
+  rules: { id: string; name: string; text: string; severity: 'block' | 'warn' }[];
+  problem?: string | null;
+  rows_in?: number;
+  rule_results?: { id?: string; name: string; severity: 'block' | 'warn'; failing: number }[];
+  plan?: RunTargetReport & { left_out: number; already_added: number };
+  target?: { sheet_id: string; sheet_name: string; project_id: string };
+  detail?: {
+    columns: string[];
+    /** target column -> incoming column, for cells that can be fixed here */
+    editable: Record<string, string>;
+    to_add: RunRow[];
+    held: RunRow[];
+    left_out: RunRow[];
+    duplicates: RunRow[];
+    dedupe_key: string[];
+  };
+}
+
+export const getRunDetail = async (runId: string): Promise<RunDetail> =>
+  (await api.get(`/api/workflow-runs/${runId}/detail`)).data;
+
+export type RowDecision =
+  | { action: 'add_anyway' | 'leave_out' | 'hold'; rowids: number[] }
+  | { action: 'fix'; rowids: [number]; column: string; value: string };
+
+export const actOnRows = async (runId: string, body: RowDecision): Promise<WorkflowRun> =>
+  (await api.post(`/api/workflow-runs/${runId}/rows`, body)).data;

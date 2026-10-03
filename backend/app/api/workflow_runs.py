@@ -29,6 +29,8 @@ from fastapi import (
     APIRouter, BackgroundTasks, Depends, File as FastAPIFile, HTTPException, UploadFile,
 )
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
+from typing import Literal, Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,7 +40,7 @@ from app.api.auth import get_current_user
 from app.api.workflows import _workflow_or_404
 from app.db.cleanup import purge_sheets, release_base_file
 from app.db.delta_log import append_deltas, get_deltas, last_batch, revert_last_batch
-from app.db.models import Sheet, User, Workflow, WorkflowRun
+from app.db.models import InboundMessage, Sheet, User, Workflow, WorkflowRun
 from app.db.session import get_db
 from app.files.attachments import get_sheet_attachments
 from app.files.base_store import get_base_file_store
@@ -65,6 +67,7 @@ _DOCUMENTS = {"pdf", "png", "jpg", "jpeg", "webp"}
 _VERIFIED_RULE = {
     "id": "_verified",
     "name": "Every value was found in the document",
+    "text": "every value read from a document must appear in that document",
     "predicate_sql": f's."{UNVERIFIED}" IS NULL',
     "severity": "block",
 }
@@ -249,6 +252,21 @@ async def _stage_document(
     }
 
 
+def _decisions(run: WorkflowRun) -> dict:
+    """The user's per-row choices on held rows: {"add": [...], "exclude": [...]}."""
+    d = (run.report or {}).get("decisions") or {}
+    return {
+        "add": sorted({int(i) for i in d.get("add") or []}),
+        "exclude": sorted({int(i) for i in d.get("exclude") or []}),
+    }
+
+
+def _landed_sources(run: WorkflowRun) -> list[int]:
+    """Staging rows already in a target. Read from the landing entries, so a
+    landing undone (here or by Ctrl+Z in the sheet) frees its rows again."""
+    return sorted({int(i) for e in (run.landed or []) for i in e.get("src") or []})
+
+
 def _run_rules(workflow: Workflow, staging: Sheet) -> list[dict]:
     """The workflow's rules, plus the built-in one for a staged document."""
     names = {c.get("name") for c in (staging.base_col_schema or [])}
@@ -271,29 +289,44 @@ def _measure(
     target_url: str, target_deltas: list[dict],
     rules: list[dict], target: dict, *, fetch: bool,
     target_attachments: list[dict] | None = None,
+    decisions: dict | None = None, already_added: list[int] | None = None,
+    detail: bool = False,
 ) -> dict:
-    """Check the rules and plan one target. With `fetch`, also return the rows."""
+    """Check the rules and plan one target. With `fetch`, also return the rows;
+    with `detail`, everything the run page shows."""
+    decisions = decisions or {}
     con = pl.open_run_connection(
         staging_url, staging_deltas, target_url, target_deltas, target_attachments
     )
     try:
         rows_in = int(con.execute("SELECT COUNT(*) FROM staging").fetchone()[0])
         rule_results = pl.check_rules(con, rules)
-        plan = pl.plan_landing(con, target)
+        pl.release_rows(con, decisions.get("add") or [])
+        plan = pl.plan_landing(
+            con, target,
+            left_out=decisions.get("exclude") or [],
+            already_added=already_added or [],
+        )
         out = {"rows_in": rows_in, "rules": rule_results,
-               "held_total": pl.blocked_count(con), "plan": plan}
+               "held_total": plan["held"], "plan": plan}
         if fetch:
             out["columns"], out["rows"] = pl.landing_rows(con)
+            out["sources"] = pl.kept_sources(con)
+        if detail:
+            out["detail"] = pl.run_detail(con, target, rules)
         return out
     finally:
         con.close()
 
 
 async def _plan_targets(
-    db: AsyncSession, user: User, workflow: Workflow, staging: Sheet, *, fetch: bool
+    db: AsyncSession, user: User, workflow: Workflow, staging: Sheet, *, fetch: bool,
+    run: WorkflowRun | None = None, detail: bool = False,
 ) -> list[dict]:
     """One measurement per target, each against that target's CURRENT state."""
     staging_deltas = await get_deltas(db, staging.id)
+    decisions = _decisions(run) if run is not None else {}
+    already = _landed_sources(run) if run is not None else []
     measured = []
     for target in workflow.targets or []:
         sheet = await _own_sheet(db, user, target.get("sheet_id"))
@@ -307,6 +340,7 @@ async def _plan_targets(
             sheet.base_file_url, await get_deltas(db, sheet.id),
             _run_rules(workflow, staging), target, fetch=fetch,
             target_attachments=await get_sheet_attachments(db, sheet.id),
+            decisions=decisions, already_added=already, detail=detail,
         )
         measured.append({"sheet": sheet, **result})
     if not measured:
@@ -364,7 +398,7 @@ async def process_run(
         await db.commit()
 
     try:
-        measured = await _plan_targets(db, user, workflow, staging, fetch=False)
+        measured = await _plan_targets(db, user, workflow, staging, fetch=False, run=run)
     except pl.PipelineError as e:
         run.report = report
         return await _fail(db, run, str(e))
@@ -376,9 +410,18 @@ async def process_run(
         "targets": _report_targets(measured),
     })
     run.report = report
-    run.status = "ready"
+    run.status = _status_after_measure(run, measured)
     run.error = None
     await db.commit()
+
+
+def _status_after_measure(run: WorkflowRun, measured: list[dict]) -> str:
+    """ready = nothing added yet. Once some rows are in, the run stays open
+    ("needs_review") while anything is still held or waiting to be added."""
+    if not run.landed:
+        return "ready"
+    pending = sum(m["plan"]["held"] + m["plan"]["landing"] for m in measured)
+    return "needs_review" if pending else "landed"
 
 
 # ── Land: commit ─────────────────────────────────────────────────────────────
@@ -408,12 +451,16 @@ async def land_run(
     should have to untangle.
     """
     try:
-        measured = await _plan_targets(db, user, workflow, staging, fetch=True)
+        measured = await _plan_targets(db, user, workflow, staging, fetch=True, run=run)
     except pl.PipelineError as e:
         return await _fail(db, run, str(e))
 
     written: list[str] = []
     landed: list[dict] = []
+    # A run can land more than once: first the rows that passed, later the
+    # held rows once they are fixed. Each landing is numbered so Undo takes
+    # back the latest one, not all of them.
+    landing_no = 1 + max((int(e.get("landing") or 1) for e in run.landed or []), default=0)
     try:
         for m in measured:
             if not m["rows"]:
@@ -432,6 +479,8 @@ async def land_run(
                 "batch_id": str(batch_id),
                 "url": url,
                 "rows": len(m["rows"]),
+                "landing": landing_no,
+                "src": m["sources"],
             })
 
         report = dict(run.report or {})
@@ -442,7 +491,7 @@ async def land_run(
             "targets": _report_targets(measured),
         })
         run.report = report
-        run.landed = landed
+        run.landed = list(run.landed or []) + landed
         # Rows held back by a rule are still waiting in staging.
         run.status = "needs_review" if measured[0]["held_total"] else "landed"
         run.error = None
@@ -611,10 +660,19 @@ async def list_runs(
 
 # ── Endpoints: one run ───────────────────────────────────────────────────────
 
+def _latest_landing(run: WorkflowRun) -> list[dict]:
+    """The entries of this run's most recent landing - what Undo takes back."""
+    entries = run.landed or []
+    if not entries:
+        return []
+    last = max(int(e.get("landing") or 1) for e in entries)
+    return [e for e in entries if int(e.get("landing") or 1) == last]
+
+
 async def _undo_blockers(db: AsyncSession, run: WorkflowRun) -> list[str]:
-    """Targets where this run is no longer the newest change."""
+    """Targets where this run's latest landing is no longer the newest change."""
     blocked = []
-    for entry in run.landed or []:
+    for entry in _latest_landing(run):
         newest = await last_batch(db, uuid.UUID(entry["sheet_id"]))
         if newest is None or newest["batch_id"] != entry["batch_id"]:
             blocked.append(entry.get("sheet_name") or entry["sheet_id"])
@@ -637,6 +695,177 @@ async def get_run(
         staging_project_id=str(staging.project_id) if staging else None,
         can_undo=can_undo,
     )
+
+
+@router.get("/{run_id}/detail")
+async def get_run_detail(
+    run_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Everything the run page shows: where the file came from, what each rule
+    found, the rows that will be added, and every held row with the rule it
+    broke and the cells that rule read. Measured now, against the target's
+    current state - the same measurement Add uses."""
+    run = await _run_or_404(run_id, current_user, db)
+    workflow = await _workflow_or_404(run.workflow_id, current_user, db)
+    staging = await _own_sheet(db, current_user, run.staging_sheet_id)
+    can_undo = (
+        run.status in _LANDED and bool(run.landed) and not await _undo_blockers(db, run)
+    )
+    out: dict = {
+        "run": _run_view(
+            run,
+            staging_project_id=str(staging.project_id) if staging else None,
+            can_undo=can_undo,
+        ),
+        "workflow": {"id": str(workflow.id), "name": workflow.name,
+                     "auto_land": bool(workflow.auto_land)},
+        "decisions": _decisions(run),
+        "source": None,
+        "rules": [],
+    }
+
+    if run.inbound_message_id:
+        msg = (
+            await db.execute(
+                select(InboundMessage).where(InboundMessage.id == run.inbound_message_id)
+            )
+        ).scalars().first()
+        siblings = (
+            await db.execute(
+                select(WorkflowRun)
+                .where(WorkflowRun.inbound_message_id == run.inbound_message_id)
+                .order_by(WorkflowRun.created_at)
+            )
+        ).scalars().all()
+        if msg is not None:
+            out["source"] = {
+                "kind": "email",
+                "from": msg.from_addr,
+                "subject": msg.subject,
+                "received_at": msg.received_at.isoformat() if msg.received_at else None,
+                "files": [
+                    {
+                        "run_id": str(r.id),
+                        "filename": r.source_filename,
+                        "status": r.status,
+                        "held": int((r.report or {}).get("held") or 0),
+                        "rows_in": int((r.report or {}).get("rows_in") or 0),
+                    }
+                    for r in siblings
+                ],
+            }
+    if out["source"] is None:
+        out["source"] = {"kind": "upload",
+                         "received_at": run.created_at.isoformat() if run.created_at else None}
+
+    if staging is None or not staging.base_file_url:
+        out["problem"] = "The incoming file for this run is no longer stored."
+        return out
+    rules = _run_rules(workflow, staging)
+    out["rules"] = [
+        {"id": str(r.get("id") or r.get("name")), "name": r.get("name"),
+         "text": r.get("text") or r.get("name"),
+         "severity": "warn" if r.get("severity") == "warn" else "block"}
+        for r in rules
+    ]
+    try:
+        measured = await _plan_targets(
+            db, current_user, workflow, staging, fetch=False, run=run, detail=True
+        )
+    except pl.PipelineError as e:
+        out["problem"] = str(e)
+        return out
+    m = measured[0]
+    out.update({
+        "rows_in": m["rows_in"],
+        "rule_results": m["rules"],
+        "plan": m["plan"],
+        "detail": m["detail"],
+        "target": {"sheet_id": str(m["sheet"].id), "sheet_name": m["sheet"].name,
+                   "project_id": str(m["sheet"].project_id)},
+    })
+    return out
+
+
+class RowAction(BaseModel):
+    # add_anyway / leave_out / hold (undo either choice) take `rowids`;
+    # fix takes one rowid, a TARGET column and the new value.
+    action: Literal["add_anyway", "leave_out", "hold", "fix"]
+    rowids: list[int] = []
+    column: Optional[str] = None
+    value: Optional[str] = None
+
+
+@router.post("/{run_id}/rows")
+async def act_on_rows(
+    run_id: UUID,
+    body: RowAction,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """The user's decision on held rows. Nothing is added to a sheet here:
+    the run is measured again and the counts change; Add still does the adding."""
+    run = await _run_or_404(run_id, current_user, db)
+    if run.status not in ("ready", "undone", "needs_review"):
+        raise HTTPException(status_code=400, detail="This run has nothing waiting to decide on.")
+    ids = sorted({int(i) for i in body.rowids})
+    if not ids:
+        raise HTTPException(status_code=400, detail="Which row?")
+    if set(ids) & set(_landed_sources(run)):
+        raise HTTPException(
+            status_code=400,
+            detail="That row is already in the sheet. Undo the addition first to change it.",
+        )
+    workflow = await _workflow_or_404(run.workflow_id, current_user, db)
+    staging = await _staging_or_fail(db, current_user, run)
+
+    if body.action == "fix":
+        if len(ids) != 1 or not body.column:
+            raise HTTPException(status_code=400, detail="A fix needs one row and one column.")
+        try:
+            measured = await _plan_targets(
+                db, current_user, workflow, staging, fetch=False, run=run, detail=True
+            )
+        except pl.PipelineError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        detail = measured[0]["detail"]
+        if body.column not in detail["columns"]:
+            raise HTTPException(
+                status_code=400, detail=f'{measured[0]["sheet"].name} has no column "{body.column}".'
+            )
+        source_col = detail["editable"].get(body.column)
+        if source_col is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f'"{body.column}" is worked out from other columns, so it '
+                       "cannot be edited here. Fix the incoming file instead.",
+            )
+        await append_deltas(db, staging.id, [{
+            "op": "sql",
+            "payload": {"sql": pl.fix_value_sql(source_col, ids[0], body.value)},
+            "summary": f"Fixed {body.column} on an incoming row",
+        }])
+    else:
+        d = _decisions(run)
+        add, exclude = set(d["add"]), set(d["exclude"])
+        if body.action == "add_anyway":
+            add |= set(ids)
+            exclude -= set(ids)
+        elif body.action == "leave_out":
+            exclude |= set(ids)
+            add -= set(ids)
+        else:  # hold: back to undecided
+            add -= set(ids)
+            exclude -= set(ids)
+        report = dict(run.report or {})
+        report["decisions"] = {"add": sorted(add), "exclude": sorted(exclude)}
+        run.report = report
+        await db.commit()
+
+    await process_run(db, current_user, workflow, run, staging)
+    return _run_view(run, staging_project_id=str(staging.project_id))
 
 
 def _discard_file(path: str) -> None:
@@ -662,8 +891,9 @@ async def download_landed(
     Parquet the landing wrote, so it is exactly what landed.
     """
     run = await _run_or_404(run_id, current_user, db)
+    # The latest landing in that sheet - "this batch" is the one just added.
     entry = next(
-        (e for e in (run.landed or []) if e.get("sheet_id") == str(sheet_id)), None
+        (e for e in reversed(run.landed or []) if e.get("sheet_id") == str(sheet_id)), None
     )
     if entry is None:
         raise HTTPException(
@@ -694,8 +924,8 @@ async def reprocess_run(
     """Measure again — after the workflow's mapping or rules were edited, or
     after held rows were fixed in the staging sheet."""
     run = await _run_or_404(run_id, current_user, db)
-    if run.status in _LANDED:
-        raise HTTPException(status_code=400, detail="This run has already landed.")
+    if run.status == "landed":
+        raise HTTPException(status_code=400, detail="Everything in this run has been added.")
     workflow = await _workflow_or_404(run.workflow_id, current_user, db)
     staging = await _staging_or_fail(db, current_user, run)
     await process_run(db, current_user, workflow, run, staging)
@@ -709,12 +939,11 @@ async def land(
     db: AsyncSession = Depends(get_db),
 ):
     run = await _run_or_404(run_id, current_user, db)
-    if run.status not in ("ready", "undone"):
+    if run.status not in ("ready", "undone", "needs_review"):
         raise HTTPException(
             status_code=400,
             detail={
-                "landed": "This run has already landed.",
-                "needs_review": "This run has already landed.",
+                "landed": "Everything in this run has been added.",
                 "failed": "This run failed and has nothing to land. Fix the "
                           "workflow, then reprocess it.",
             }.get(run.status, f"This run is not ready to land (status: {run.status})."),
@@ -752,11 +981,19 @@ async def undo_run(
         )
 
     urls = []
-    for entry in run.landed:
+    latest = _latest_landing(run)
+    for entry in latest:
         reverted = await revert_last_batch(db, uuid.UUID(entry["sheet_id"]))
         urls.extend((reverted or {}).get("files", []))
-    run.landed = []
-    run.status = "undone"
+    taken = {e["batch_id"] for e in latest}
+    run.landed = [e for e in run.landed if e["batch_id"] not in taken]
+    if run.landed:
+        # Earlier landings stay; the rows of this one are waiting again.
+        workflow = await _workflow_or_404(run.workflow_id, current_user, db)
+        staging = await _staging_or_fail(db, current_user, run)
+        await process_run(db, current_user, workflow, run, staging)
+    else:
+        run.status = "undone"
     run.finished_at = datetime.utcnow()
     await db.commit()
     # After the commit: a file removed before it would leave deltas pointing at

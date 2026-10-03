@@ -7,6 +7,7 @@ import { ProjectsPage } from './pages/ProjectsPage';
 import { ProjectPage } from './pages/ProjectPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { WorkflowsPage } from './pages/WorkflowsPage';
+import { RunPage } from './pages/RunPage';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { Layout } from './components/Layout';
 import UniverTest from './pages/UniverTest';
@@ -79,6 +80,17 @@ function App() {
             }
           />
         ))}
+        {/* One file that came into a workflow: its rows, and what was held and why */}
+        <Route
+          path="/workflows/:workflowId/runs/:runId"
+          element={
+            <ProtectedRoute>
+              <Layout>
+                <RunPage />
+              </Layout>
+            </ProtectedRoute>
+          }
+        />
         {/* Settings Route */}
         <Route
           path="/settings"
