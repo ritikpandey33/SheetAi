@@ -1,12 +1,21 @@
 import { create } from 'zustand';
 
 const NAV_KEY = 'sheetai.navCollapsed';
+const NAV_HIDDEN_KEY = 'sheetai.navHidden';
 
-const readNavCollapsed = (): boolean => {
+const readFlag = (key: string): boolean => {
   try {
-    return localStorage.getItem(NAV_KEY) === '1';
+    return localStorage.getItem(key) === '1';
   } catch {
     return false;
+  }
+};
+
+const writeFlag = (key: string, on: boolean) => {
+  try {
+    localStorage.setItem(key, on ? '1' : '0');
+  } catch {
+    // Storage unavailable (private mode): the toggle still works this session.
   }
 };
 
@@ -31,6 +40,19 @@ interface UiState {
    *  unlike focus mode, a narrow nav is still a working app. */
   navCollapsed: boolean;
   toggleNavCollapsed: () => void;
+
+  /** The left navigation hidden completely, from the top bar's panel button. */
+  navHidden: boolean;
+  toggleNavHidden: () => void;
+
+  /**
+   * Sheet only: the grid, its toolbar and the assistant — no frame, no sheet
+   * header, no findings bar. One step further than focus mode, for when the
+   * data itself needs every pixel. Not persisted, for the same reason as
+   * focus mode.
+   */
+  sheetOnly: boolean;
+  setSheetOnly: (on: boolean) => void;
 }
 
 export const useUiStore = create<UiState>((set) => ({
@@ -38,15 +60,20 @@ export const useUiStore = create<UiState>((set) => ({
   setFocusMode: (on) => set({ focusMode: on }),
   toggleFocusMode: () => set((s) => ({ focusMode: !s.focusMode })),
 
-  navCollapsed: readNavCollapsed(),
+  navCollapsed: readFlag(NAV_KEY),
   toggleNavCollapsed: () =>
     set((s) => {
-      const next = !s.navCollapsed;
-      try {
-        localStorage.setItem(NAV_KEY, next ? '1' : '0');
-      } catch {
-        // Storage unavailable (private mode): the toggle still works this session.
-      }
-      return { navCollapsed: next };
+      writeFlag(NAV_KEY, !s.navCollapsed);
+      return { navCollapsed: !s.navCollapsed };
     }),
+
+  navHidden: readFlag(NAV_HIDDEN_KEY),
+  toggleNavHidden: () =>
+    set((s) => {
+      writeFlag(NAV_HIDDEN_KEY, !s.navHidden);
+      return { navHidden: !s.navHidden };
+    }),
+
+  sheetOnly: false,
+  setSheetOnly: (on) => set({ sheetOnly: on }),
 }));

@@ -14,6 +14,9 @@ import { workflowsSummary } from '../services/workflows';
  */
 export const Layout = ({ children }: { children: React.ReactNode }) => {
   const focusMode = useUiStore((s) => s.focusMode);
+  const sheetOnly = useUiStore((s) => s.sheetOnly);
+  const navHidden = useUiStore((s) => s.navHidden);
+  const frameless = focusMode || sheetOnly;
   const fetchProjects = useProjectStore((s) => s.fetchProjects);
   const location = useLocation();
   const [waiting, setWaiting] = useState(0);
@@ -31,9 +34,9 @@ export const Layout = ({ children }: { children: React.ReactNode }) => {
 
   return (
     <div className="flex flex-col h-screen w-full bg-primary overflow-hidden font-sans">
-      {!focusMode && <TopBar />}
+      {!frameless && <TopBar />}
       <div className="flex flex-1 min-h-0 w-full">
-        {!focusMode && <SideNav waiting={waiting} />}
+        {!frameless && !navHidden && <SideNav waiting={waiting} />}
         <main className="flex flex-1 min-w-0 flex-col overflow-hidden">{children}</main>
       </div>
     </div>

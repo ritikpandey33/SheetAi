@@ -19,6 +19,7 @@
  * so attaching a file in one conversation can never leak into another.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { ArrowLeft, FileSpreadsheet, History, Plus, Sparkles } from 'lucide-react';
 import type { ActionItem, ExecutionResult } from '../../services/commandExecutor';
 import api from '../../services/api';
 import { MarkdownMessage } from '../MarkdownMessage';
@@ -121,7 +122,19 @@ interface ChatPanelProps {
   /** A prompt pushed in from elsewhere (a scan finding's Fix button). Fills
    *  the composer rather than sending: the user still decides. */
   prefill?: { text: string; goalMode?: boolean; nonce: number } | null;
+  /** What the assistant is looking at, for the empty state's context card. */
+  contextTitle?: string;
+  contextDetail?: string;
 }
+
+// Starters for an empty conversation. Each is a request the assistant can
+// actually answer from any sheet — none assumes a column that may not exist.
+const SUGGESTIONS = [
+  "What's in this sheet?",
+  'What needs fixing here?',
+  'Find duplicate rows',
+  'Summarise the totals by a column',
+];
 
 const ACCEPTED_TYPES = '.pdf,.png,.jpg,.jpeg,.webp';
 const MAX_FILES = 5;
@@ -150,8 +163,13 @@ export const ChatPanel = ({
   onHide,
   tables = [],
   prefill = null,
+  contextTitle,
+  contextDetail,
 }: ChatPanelProps) => {
   const [messages, setMessages] = useState<ChatMsg[]>([]);
+  // True while the previous conversation is being fetched, so the empty
+  // state's suggestions don't flash up in front of a thread that exists.
+  const [restoring, setRestoring] = useState(false);
   const [input, setInput] = useState('');
   const [isRunning, setIsRunning] = useState(false);
   const [isExtracting, setIsExtracting] = useState(false);
@@ -249,9 +267,13 @@ export const ChatPanel = ({
     setDocContext(loadDocCtx(sessionIdRef.current));
 
     // User explicitly started a new chat — don't resurrect the old one
-    if (saved === NEW_CHAT_SENTINEL) return;
+    if (saved === NEW_CHAT_SENTINEL) {
+      setRestoring(false);
+      return;
+    }
 
     let cancelled = false;
+    setRestoring(true);
     const loadSession = async (sessionId: string) => {
       const res = await api.get(`/api/chat/sessions/${sessionId}/messages`, {
         params: { limit: HISTORY_PAGE },
@@ -287,7 +309,9 @@ export const ChatPanel = ({
       } catch (err) {
         console.error('[ChatPanel] Session fallback failed:', err);
       }
-    })();
+    })().finally(() => {
+      if (!cancelled) setRestoring(false);
+    });
 
     return () => {
       cancelled = true;
@@ -779,15 +803,23 @@ export const ChatPanel = ({
   return (
     <div className="w-full h-full min-w-0 flex flex-col border-l border-border bg-white">
       {/* Header */}
-      <div className="h-12 flex items-center pl-4 pr-2.5 border-b border-border shrink-0 gap-1.5">
-        <span className="flex-1 text-[13px] font-medium text-text-primary truncate">AI Assistant</span>
+      <div className="h-14 flex items-center pl-3.5 pr-2.5 border-b border-border shrink-0 gap-1.5">
+        <span className="w-8 h-8 rounded-lg bg-brand flex items-center justify-center shrink-0">
+          <Sparkles size={15} className="text-white" />
+        </span>
+        <span className="flex-1 min-w-0 leading-tight ml-1">
+          <span className="block text-[13px] font-semibold text-text-primary truncate">SheetAI Assistant</span>
+          <span className="block text-[11px] text-text-muted truncate">
+            Reads this sheet · every change can be undone
+          </span>
+        </span>
         <button
-          className="text-[14px] text-text-muted hover:text-text-primary px-1.5 py-1 rounded-md transition-colors"
+          className="text-text-muted hover:text-text-primary hover:bg-hover p-1.5 rounded-md transition-colors"
           onClick={() => setShowHistory((v) => !v)}
           title={showHistory ? 'Back to chat' : 'Chat history'}
           type="button"
         >
-          {showHistory ? '←' : '🕐'}
+          {showHistory ? <ArrowLeft size={15} /> : <History size={15} />}
         </button>
         {onToggleFullscreen && (
           <button
@@ -826,12 +858,12 @@ export const ChatPanel = ({
           </button>
         )}
         <button
-          className="text-[11px] font-medium bg-text-primary text-white px-2.5 py-1 rounded-md"
+          className="flex items-center gap-1 text-[11.5px] font-medium text-brand-text border border-border hover:border-brand px-2 h-7 rounded-md transition-colors ml-0.5"
           onClick={clearSession}
           title="New chat"
           type="button"
         >
-          + New
+          <Plus size={13} /> New
         </button>
       </div>
 
@@ -865,11 +897,55 @@ export const ChatPanel = ({
               </button>
             )}
 
+            {messages.length === 0 && !isRunning && !restoring && (
+              <div className="flex flex-col gap-4 pt-1">
+                {contextTitle && (
+                  <div>
+                    <div className="text-[10.5px] font-semibold tracking-wider text-text-muted mb-1.5">
+                      CONTEXT
+                    </div>
+                    <div className="flex items-center gap-2.5 border border-border rounded-lg px-3 py-2.5 bg-primary">
+                      <FileSpreadsheet size={16} className="text-accent-green shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-[12.5px] font-medium text-text-primary truncate">
+                          {contextTitle}
+                        </div>
+                        {contextDetail && (
+                          <div className="text-[11px] text-text-muted truncate">{contextDetail}</div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+                <div>
+                  <div className="text-[10.5px] font-semibold tracking-wider text-text-muted mb-1.5">
+                    SUGGESTED FOR THIS SHEET
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    {SUGGESTIONS.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        onClick={() => {
+                          // Fills, never sends: the user still decides.
+                          setInput(s);
+                          requestAnimationFrame(() => composerRef.current?.focus());
+                        }}
+                        className="text-left text-[12.5px] text-text-primary border border-border rounded-lg px-3 py-2 hover:border-brand hover:bg-brand-light transition-colors"
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
             {messages.map((msg) =>
               msg.role === 'user' ? (
                 <div key={msg.id} className="flex justify-end">
                   <div
-                    className={`max-w-[90%] bg-[#EDEAE2] rounded-[8px_8px_2px_8px] px-2.5 py-1.5 text-[12px] leading-[18px] text-text-primary ${msg.restored ? 'opacity-75' : ''}`}
+                    className={`max-w-[90%] bg-brand-light rounded-[8px_8px_2px_8px] px-2.5 py-1.5 text-[12px] leading-[18px] text-text-primary ${msg.restored ? 'opacity-75' : ''}`}
                   >
                     {msg.content}
                   </div>
@@ -1175,7 +1251,7 @@ export const ChatPanel = ({
                   width and the controls sit under it, so a long instruction is
                   readable while being written instead of scrolling inside a
                   20px slot squeezed between four buttons. */}
-              <div className="flex flex-col gap-1 bg-primary border border-border rounded-lg px-2 pt-1.5 pb-1 focus-within:border-text-muted transition-colors">
+              <div className="flex flex-col gap-1 bg-white border border-border rounded-lg px-2 pt-1.5 pb-1 focus-within:border-brand transition-colors">
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -1194,7 +1270,7 @@ export const ChatPanel = ({
                   }}
                   onKeyDown={handleKeyDown}
                   onBlur={() => setMention(null)}
-                  placeholder={agentMode ? 'Describe the job — e.g. clean this sheet…' : 'Ask AI or attach a document…'}
+                  placeholder={agentMode ? 'Describe the job — e.g. clean this sheet…' : 'Ask about this sheet, or tell it what to change…'}
                   rows={1}
                   className="w-full bg-transparent border-none outline-none resize-none text-[12px] leading-[20px] text-text-primary placeholder:text-text-muted overflow-y-auto"
                 />
@@ -1240,7 +1316,7 @@ export const ChatPanel = ({
                     </span>
                   )}
                   <button
-                    className="w-[25px] h-[25px] rounded-md bg-text-primary text-white flex items-center justify-center shrink-0 disabled:opacity-30"
+                    className="w-[27px] h-[27px] rounded-md bg-brand hover:bg-brand-hover text-white flex items-center justify-center shrink-0 disabled:opacity-30"
                     onClick={handleSend}
                     disabled={isRunning || (!input.trim() && attachedFiles.length === 0)}
                     type="button"
@@ -1252,6 +1328,11 @@ export const ChatPanel = ({
                     </svg>
                   </button>
                 </div>
+              </div>
+              {/* True of every reply: answers are read from the sheet, and a
+                  change lands with an Undo on the message that made it. */}
+              <div className="text-[10.5px] text-text-muted text-center mt-1.5">
+                Answers come from your sheet · every change can be undone
               </div>
             </div>
           </div>

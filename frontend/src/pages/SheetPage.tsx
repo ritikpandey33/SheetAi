@@ -77,10 +77,24 @@ export const SheetPage = () => {
   // rendered by Layout, above this page.
   const focusMode = useUiStore((s) => s.focusMode);
   const setFocusMode = useUiStore((s) => s.setFocusMode);
+  // Sheet only goes one step further: the sheet header and findings bar go
+  // too, leaving Univer and the assistant. Toggled from Univer's own toolbar.
+  const sheetOnly = useUiStore((s) => s.sheetOnly);
+  const setSheetOnly = useUiStore((s) => s.setSheetOnly);
+  const toggleSheetOnly = useCallback(
+    () => setSheetOnly(!useUiStore.getState().sheetOnly),
+    [setSheetOnly]
+  );
 
   // Leaving the sheet must always restore the nav — otherwise the Dashboard
   // renders with no way to navigate anywhere and the app looks broken.
-  useEffect(() => () => setFocusMode(false), [setFocusMode]);
+  useEffect(
+    () => () => {
+      setFocusMode(false);
+      setSheetOnly(false);
+    },
+    [setFocusMode, setSheetOnly]
+  );
 
   // Extra tables attached to this sheet. They live server-side in the same
   // DuckDB connection as the sheet, so the AI can JOIN them.
@@ -143,15 +157,20 @@ export const SheetPage = () => {
         e.preventDefault();
         setFocusMode(!focusMode);
       } else if (e.key === 'Escape') {
+        // Escape inside a text field (the composer, a cell being edited) is
+        // that field's — cancelling an edit must not also drop the layout.
+        const t = e.target as HTMLElement | null;
+        if (t && (t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA')) return;
         // Layered on purpose: Escape backs out of one thing at a time, the
         // innermost first, rather than dumping the user all the way out.
         if (chat.mode === 'full') chat.setMode('normal');
+        else if (sheetOnly) setSheetOnly(false);
         else if (focusMode) setFocusMode(false);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [chat.mode, chat.setMode, focusMode, setFocusMode]);
+  }, [chat.mode, chat.setMode, focusMode, setFocusMode, sheetOnly, setSheetOnly]);
 
   // Dispose the mutation listener + timers on unmount
   useEffect(() => {
@@ -386,7 +405,7 @@ export const SheetPage = () => {
   return (
     <div className="flex flex-1 min-h-0 w-full flex-col bg-white">
       {/* Top header bar for the sheet */}
-      <div className="h-12 border-b border-border flex items-center px-4 justify-between bg-white shrink-0 shadow-sm z-10">
+      <div className={`h-12 border-b border-border flex items-center px-4 justify-between bg-white shrink-0 shadow-sm z-10 ${sheetOnly ? 'hidden' : ''}`}>
         <div className="flex items-center gap-1.5 min-w-0 text-[13px]">
           {/* Breadcrumb. In focus mode this bar is the ONLY navigation left on
               screen, so every part of it leaves focus mode on the way out. */}
@@ -521,7 +540,7 @@ export const SheetPage = () => {
       </div>
 
       {/* What is wrong with this sheet — shown before the user has to ask */}
-      {sheetId && sheetData && (
+      {sheetId && sheetData && !sheetOnly && (
         <ScanPanel
           sheetId={sheetId}
           refreshKey={scanKey}
@@ -541,6 +560,7 @@ export const SheetPage = () => {
       )}
 
       {/* Tables attached to this sheet, if any */}
+      {!sheetOnly && (
       <AttachmentBar
         attachments={attachments}
         busyName={attaching}
@@ -548,6 +568,7 @@ export const SheetPage = () => {
         onRemove={handleRemoveAttachment}
         onDismissError={() => setAttachError(null)}
       />
+      )}
 
       {/* Main content area: spreadsheet + chat panel.
           Dropping a file here attaches it as a second table rather than
@@ -605,6 +626,7 @@ export const SheetPage = () => {
             <SpreadsheetShell
               sheetData={sheetData}
               onUniverReady={handleUniverReady}
+              onToggleSheetOnly={toggleSheetOnly}
             />
           )}
         </div>
@@ -635,6 +657,8 @@ export const SheetPage = () => {
                 onDataChanged={handleBaseDataChanged}
                 onFormatRules={handleFormatRules}
                 prefill={chatPrefill}
+                contextTitle={sheetName}
+                contextDetail={projectName}
                 tables={[
                   { name: 'sheet', hint: 'this sheet' },
                   ...attachments.map((a) => ({

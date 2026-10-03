@@ -30,6 +30,10 @@ import { UniverSheetsSortPlugin } from '@univerjs/sheets-sort';
 import { UniverSheetsSortUIPlugin } from '@univerjs/sheets-sort-ui';
 
 import '@univerjs/sheets/facade';
+// Adds createMenu / registerComponent, for the "sheet only" toolbar button.
+import '@univerjs/ui/facade';
+import { FUniver } from '@univerjs/core/facade';
+import { FullscreenIcon } from '@univerjs/icons';
 // Adds FRange.sort() — required by the sort_range AI action
 import '@univerjs/sheets-sort/facade';
 
@@ -44,6 +48,9 @@ import SheetsSortUIEnUS from '@univerjs/sheets-sort-ui/locale/en-US';
 interface SpreadsheetShellProps {
   sheetData: any;
   onUniverReady?: (univer: Univer) => void;
+  /** The toolbar's "sheet only" button: hide everything but the grid and
+   *  the assistant. Absent = no button. */
+  onToggleSheetOnly?: () => void;
 }
 
 const CONTAINER_ID = 'univer-spreadsheet-container';
@@ -94,8 +101,11 @@ const buildCleanData = (sheetData: any) => {
   return cleanData;
 };
 
-export const SpreadsheetShell = ({ sheetData, onUniverReady }: SpreadsheetShellProps) => {
+export const SpreadsheetShell = ({ sheetData, onUniverReady, onToggleSheetOnly }: SpreadsheetShellProps) => {
   const univerRef = useRef<Univer | null>(null);
+  // The menu is registered once with Univer; the latest callback is read at click time.
+  const sheetOnlyRef = useRef(onToggleSheetOnly);
+  sheetOnlyRef.current = onToggleSheetOnly;
   // true after the first workbook unit has been created
   const unitCreatedRef = useRef(false);
 
@@ -137,13 +147,41 @@ export const SpreadsheetShell = ({ sheetData, onUniverReady }: SpreadsheetShellP
     univer.registerPlugin(UniverDocsPlugin, { hasScroll: false });
     univer.registerPlugin(UniverDocsUIPlugin);
     univer.registerPlugin(UniverSheetsPlugin);
-    univer.registerPlugin(UniverSheetsUIPlugin);
+    // Every value in a base file is stored as text by design (see backend
+    // ingest.py) and typed at read time, so Univer's "Number stored as text"
+    // corner marks and hover alert would flag nearly every number in every
+    // sheet. They are noise here, not a finding.
+    univer.registerPlugin(UniverSheetsUIPlugin, {
+      disableForceStringAlert: true,
+      disableForceStringMark: true,
+    });
     univer.registerPlugin(UniverSheetsFormulaPlugin);
     univer.registerPlugin(UniverSheetsFormulaUIPlugin);
     univer.registerPlugin(UniverSheetsSortPlugin);
     univer.registerPlugin(UniverSheetsSortUIPlugin);
     univer.registerPlugin(UniverFindReplacePlugin);
     univer.registerPlugin(UniverSheetsFindReplacePlugin);
+
+    // "Sheet only": a button at the end of the toolbar's Start group.
+    if (sheetOnlyRef.current) {
+      try {
+        const api = FUniver.newAPI(univer);
+        api.registerComponent('SheetAiSheetOnlyIcon', FullscreenIcon);
+        api
+          .createMenu({
+            id: 'sheetai.sheet-only',
+            title: '',
+            tooltip: 'Sheet only — hide everything but the grid and the assistant (Esc to leave)',
+            icon: 'SheetAiSheetOnlyIcon',
+            action: () => sheetOnlyRef.current?.(),
+          })
+          .appendTo('ribbon.start.others');
+      } catch (e) {
+        // A Univer upgrade that moves this API must not take the sheet down;
+        // the button is a convenience, the page header has the same toggle.
+        console.warn('[Univer] could not add the sheet-only button', e);
+      }
+    }
 
     // Notify SheetPage so it can store the instance for Facade API calls.
     onUniverReady?.(univer);

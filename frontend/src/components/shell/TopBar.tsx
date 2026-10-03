@@ -7,7 +7,16 @@
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { FileSpreadsheet, FolderClosed, LayoutGrid, LogOut, Search, Workflow } from 'lucide-react';
+import {
+  FileSpreadsheet,
+  FolderClosed,
+  LayoutGrid,
+  LogOut,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Search,
+  Workflow,
+} from 'lucide-react';
 import { useUserStore } from '../../stores/userStore';
 import { useUiStore } from '../../stores/uiStore';
 import { useProjectStore } from '../../stores/projectStore';
@@ -31,6 +40,10 @@ const initials = (name: string) =>
 export const TopBar = () => {
   const { user, logout } = useUserStore();
   const navCollapsed = useUiStore((s) => s.navCollapsed);
+  const navHidden = useUiStore((s) => s.navHidden);
+  const toggleNavHidden = useUiStore((s) => s.toggleNavHidden);
+  // With the nav hidden there is no column to line the brand up with.
+  const brandWidth = navHidden ? 'w-auto px-4' : navCollapsed ? 'w-[64px] justify-center' : 'w-[264px] px-4';
   const projects = useProjectStore((s) => s.projects);
   const navigate = useNavigate();
   const location = useLocation();
@@ -111,19 +124,26 @@ export const TopBar = () => {
       {/* Brand — exactly as wide as the sidebar below it, so the two read as one column */}
       <button
         onClick={() => navigate('/')}
-        className={`flex items-center gap-2.5 h-full shrink-0 border-r border-nav-line ${
-          navCollapsed ? 'w-[64px] justify-center' : 'w-[264px] px-4'
-        }`}
+        className={`flex items-center gap-2.5 h-full shrink-0 border-r border-nav-line ${brandWidth}`}
       >
         <span className="w-8 h-8 rounded-lg bg-brand flex items-center justify-center">
           <LayoutGrid size={16} className="text-white" />
         </span>
-        <span className={`text-left leading-tight ${navCollapsed ? 'hidden' : ''}`}>
+        <span className={`text-left leading-tight ${navCollapsed && !navHidden ? 'hidden' : ''}`}>
           <span className="block text-[14px] font-semibold text-white">SheetAI</span>
           <span className="block text-[11px] text-nav-muted truncate max-w-[150px]">
             {onWorkflows ? 'Workflows' : 'Projects'}
           </span>
         </span>
+      </button>
+
+      <button
+        onClick={toggleNavHidden}
+        className="p-2 -ml-2 rounded-md text-nav-muted hover:text-white hover:bg-nav-hover"
+        title={navHidden ? 'Show the side menu' : 'Hide the side menu'}
+        aria-pressed={!navHidden}
+      >
+        {navHidden ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
       </button>
 
       {/* Jump-to search */}
