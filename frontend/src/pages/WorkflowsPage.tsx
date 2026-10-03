@@ -1,5 +1,5 @@
 /**
- * WorkflowsPage — send a file to a workflow and watch it land.
+ * WorkflowsPage — the overview of every workflow, and each workflow's home.
  *
  * A pipeline workflow has a target sheet, a column mapping, rules and a
  * duplicate key. Dropping a file on it does NOT change the target: the server
@@ -9,7 +9,18 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { Download, Plus, Repeat, Trash2, Undo2, Upload, Workflow as WorkflowIcon } from 'lucide-react';
+import {
+  Download,
+  FileSpreadsheet,
+  Mail,
+  Plus,
+  Repeat,
+  ShieldCheck,
+  Trash2,
+  Undo2,
+  Upload,
+  Workflow as WorkflowIcon,
+} from 'lucide-react';
 import { useProjectStore } from '../stores/projectStore';
 import {
   createPipeline,
@@ -33,7 +44,9 @@ import {
   inboxStatus,
   processAttachment,
   workflowInbox,
+  workflowsSummary,
   type InboundMessage,
+  type WorkflowsSummary,
   type PipelineInput,
   type Workflow,
   type WorkflowRule,
@@ -43,7 +56,7 @@ import {
 const btn =
   'text-[12.5px] px-3 py-1.5 rounded-md border border-border text-text-secondary hover:bg-hover disabled:opacity-40';
 const btnPrimary =
-  'text-[12.5px] px-3 py-1.5 rounded-md bg-text-primary text-white hover:opacity-90 disabled:opacity-40';
+  'text-[12.5px] px-3 py-1.5 rounded-md bg-brand text-white hover:bg-brand-hover disabled:opacity-40';
 const input =
   'text-[12.5px] border border-border rounded-md px-2.5 py-1.5 outline-none focus:border-text-muted bg-white';
 
@@ -1004,6 +1017,13 @@ export const WorkflowsPage = () => {
   const [dragOver, setDragOver] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [mailboxConfigured, setMailboxConfigured] = useState(false);
+  const [summary, setSummary] = useState<WorkflowsSummary | null>(null);
+  const [tab, setTab] = useState<'happened' | 'checks' | 'emails'>('happened');
+  const [landing, setLanding] = useState(false);
+
+  const loadSummary = useCallback(() => {
+    workflowsSummary().then(setSummary).catch(() => undefined);
+  }, []);
 
   const sheets: SheetOption[] = useMemo(
     () =>
@@ -1027,11 +1047,12 @@ export const WorkflowsPage = () => {
 
   useEffect(() => {
     refresh();
+    loadSummary();
     fetchProjects();
     inboxStatus()
       .then((s) => setMailboxConfigured(s.configured))
       .catch(() => setMailboxConfigured(false));
-  }, [refresh, fetchProjects]);
+  }, [refresh, fetchProjects, loadSummary]);
 
   const reloadRuns = () => {
     if (selected) listRuns(selected.id).then(setRuns).catch(() => undefined);
@@ -1044,6 +1065,7 @@ export const WorkflowsPage = () => {
     setRuns([]);
     setEditing(false);
     setError(null);
+    setTab('happened');
     if (!selectedId || selectedKind !== 'pipeline') return;
     let live = true;
     listRuns(selectedId)
@@ -1110,89 +1132,77 @@ export const WorkflowsPage = () => {
     }
   };
 
-  const targetLabel = (w: Workflow) =>
-    sheets.find((s) => s.id === w.targets[0]?.sheet_id)?.label ?? 'a sheet that no longer exists';
+  const targetSheet = (w: Workflow) => sheets.find((s) => s.id === w.targets[0]?.sheet_id);
+
+  const sourceLine = (w: Workflow) => {
+    const parts = ['Files you drop in'];
+    if (w.email_enabled && w.allowed_senders.length)
+      parts.unshift(`Email from ${w.allowed_senders.join(', ')}`);
+    return parts.join(' · ');
+  };
+
+  const when = (iso: string | null) =>
+    iso
+      ? new Date(`${iso}Z`).toLocaleString(undefined, {
+          day: 'numeric',
+          month: 'short',
+          hour: '2-digit',
+          minute: '2-digit',
+        })
+      : '';
+
+  const startNew = () => {
+    setDraft(emptyDraft());
+    setCreating(true);
+    setEditing(false);
+    setError(null);
+    navigate('/workflows');
+  };
+
+  const pipelines = workflows.filter((w) => w.kind === 'pipeline');
+  const replays = workflows.filter((w) => w.kind !== 'pipeline');
+  const waitingRun = runs.find((r) => r.status === 'ready');
+
+  const landWaiting = async () => {
+    if (!waitingRun) return;
+    setLanding(true);
+    setError(null);
+    try {
+      await replaceRun(await landRun(waitingRun.id));
+      loadSummary();
+    } catch (e) {
+      setError(workflowError(e));
+    } finally {
+      setLanding(false);
+    }
+  };
+
+  const errorBox = error && (
+    <div className="text-[12.5px] text-accent-red-text bg-accent-red-bg rounded-lg px-3 py-2 mb-4">
+      {error}
+    </div>
+  );
 
   return (
-    <div className="flex flex-1 min-h-0 bg-white">
-      {/* List */}
-      <div className="w-[280px] shrink-0 border-r border-border bg-primary flex flex-col">
-        <div className="flex items-center px-4 py-3 border-b border-border">
-          <h1 className="text-[14px] font-medium text-text-primary flex-1">Workflows</h1>
-          <button
-            className="flex items-center gap-1 text-[12px] text-text-secondary hover:text-text-primary"
-            onClick={() => {
-              setDraft(emptyDraft());
-              setCreating(true);
-              setEditing(false);
-              setError(null);
-              navigate('/workflows');
-            }}
-          >
-            <Plus size={13} /> New
-          </button>
-        </div>
-        <div className="flex-1 overflow-y-auto p-2 flex flex-col gap-0.5">
-          {loading ? (
-            <div className="text-[12px] text-text-muted px-2 py-2">Loading…</div>
-          ) : workflows.length === 0 ? (
-            <div className="text-[12px] text-text-muted px-2 py-2">No workflows yet.</div>
-          ) : (
-            workflows.map((w) => (
-              <div
-                key={w.id}
-                onClick={() => {
-                  setCreating(false);
-                  navigate(`/workflows/${w.id}`);
-                }}
-                className={`group flex items-center gap-2 px-2 py-1.5 rounded-[7px] cursor-pointer ${
-                  w.id === workflowId && !creating ? 'bg-active' : 'hover:bg-hover'
-                }`}
-              >
-                {w.kind === 'pipeline' ? (
-                  <WorkflowIcon size={13} className="text-text-muted shrink-0" />
-                ) : (
-                  <Repeat size={13} className="text-text-muted shrink-0" />
-                )}
-                <div className="flex-1 min-w-0">
-                  <div className="text-[12.5px] text-text-primary truncate">{w.name}</div>
-                  <div className="text-[10.5px] text-text-muted truncate">
-                    {w.kind === 'pipeline' ? 'Takes files in' : 'Replays steps on a sheet'}
-                    {w.run_count > 0 && ` · run ${w.run_count}x`}
-                  </div>
-                </div>
-                <button
-                  className="opacity-0 group-hover:opacity-100 text-text-muted hover:text-red-500 p-1"
-                  title="Delete workflow"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    remove(w);
-                  }}
-                >
-                  <Trash2 size={12} />
-                </button>
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-
-      {/* Detail */}
-      <div className="flex-1 min-w-0 overflow-y-auto">
-        <div className="max-w-3xl mx-auto px-6 py-8">
-          {error && (
-            <div className="text-[12px] text-red-700 bg-red-50 border border-red-200 rounded-md px-3 py-2 mb-4">
-              {error}
+    <div className="flex-1 overflow-y-auto">
+      <div className="max-w-[1120px] mx-auto px-8 py-8">
+        {/* ── New workflow ─────────────────────────────────────────────── */}
+        {creating ? (
+          <>
+            <div className="text-[12.5px] text-text-muted mb-1">
+              <button onClick={() => setCreating(false)} className="hover:text-text-primary">
+                Workflows
+              </button>
+              <span className="mx-1.5">›</span>
+              <span className="text-text-secondary">New workflow</span>
             </div>
-          )}
-
-          {creating ? (
-            <>
-              <h2 className="text-[16px] font-medium text-text-primary mb-1">New workflow</h2>
-              <p className="text-[12px] text-text-muted mb-5">
-                A workflow takes a file, cleans and checks it, and adds its rows to a sheet in
-                that sheet's columns.
-              </p>
+            <h1 className="text-[26px] font-semibold text-text-primary">New workflow</h1>
+            <p className="text-[13.5px] text-text-secondary mt-1 mb-6">
+              A workflow takes files as they arrive, checks them, and adds the good rows to a sheet
+              in that sheet's columns.
+            </p>
+            {errorBox}
+            <div className="bg-white border border-border rounded-xl p-6">
               <SetupForm
                 draft={draft}
                 setDraft={setDraft}
@@ -1212,155 +1222,567 @@ export const WorkflowsPage = () => {
                   Cancel
                 </button>
               </div>
-            </>
-          ) : !selected ? (
-            <div className="text-[13px] text-text-muted">
-              {workflows.length
-                ? 'Pick a workflow on the left, or create a new one.'
-                : 'Create a workflow to send files into a sheet.'}
             </div>
-          ) : selected.kind === 'replay' ? (
-            <>
-              <h2 className="text-[16px] font-medium text-text-primary">{selected.name}</h2>
-              <p className="text-[12px] text-text-muted mt-1 mb-4">
-                A saved set of cleaning steps
-                {selected.source_sheet_name ? `, from ${selected.source_sheet_name}` : ''}. To run
-                it, open a sheet and use its Workflows button.
-              </p>
-              <div className="flex flex-col gap-1">
-                {selected.steps.map((s, i) => (
-                  <div key={i} className="border border-border rounded-md px-3 py-2">
-                    <div className="text-[12px] text-text-primary">
-                      {i + 1}. {s.purpose}
+          </>
+        ) : !selected ? (
+          /* ── Overview ─────────────────────────────────────────────────── */
+          <>
+            <div className="text-[12.5px] text-text-muted mb-1">Workflows › Overview</div>
+            <div className="flex items-end gap-4">
+              <div className="flex-1">
+                <h1 className="text-[26px] font-semibold text-text-primary leading-tight">Workflows</h1>
+                <p className="text-[13.5px] text-text-secondary mt-1">
+                  Your recurring data jobs — files come in, checked rows land in your sheets.
+                  Anything wrong is held back and explained.
+                </p>
+              </div>
+              <button
+                onClick={startNew}
+                className="flex items-center gap-1.5 h-10 px-4 rounded-lg bg-brand text-white text-[13px] font-medium hover:bg-brand-hover"
+              >
+                <Plus size={16} /> New workflow
+              </button>
+            </div>
+
+            <div className="mt-5">{errorBox}</div>
+
+            {summary && summary.waiting > 0 && (
+              <div className="bg-brand-light border border-brand/20 rounded-xl px-4 py-3 text-[13px] text-brand-text flex items-center gap-2">
+                <span className="w-2 h-2 rounded-full bg-brand" />
+                {summary.waiting} file{summary.waiting === 1 ? ' is' : 's are'} waiting for you —
+                nothing from {summary.waiting === 1 ? 'it' : 'them'} has been added yet.
+                <button
+                  onClick={() =>
+                    document.getElementById('waiting')?.scrollIntoView({ behavior: 'smooth' })
+                  }
+                  className="font-medium underline"
+                >
+                  Review now →
+                </button>
+              </div>
+            )}
+
+            {/* Numbers for the last 7 days */}
+            {summary && (
+              <div className="mt-4 grid grid-cols-2 md:grid-cols-4 gap-4">
+                {[
+                  { label: 'Files received', value: summary.week.files, sub: 'last 7 days', dot: 'bg-text-muted' },
+                  { label: 'Rows added', value: summary.week.rows_added, sub: 'into your sheets', dot: 'bg-accent-green' },
+                  { label: 'Rows held back', value: summary.week.rows_held, sub: 'none added silently', dot: 'bg-accent-amber-text', tone: 'text-accent-amber-text' },
+                  { label: 'Duplicates skipped', value: summary.week.duplicates, sub: 'already in the sheet', dot: 'bg-text-muted' },
+                ].map((c) => (
+                  <div key={c.label} className="bg-white border border-border rounded-xl px-5 py-4">
+                    <div className="flex items-center justify-between text-[12.5px] text-text-secondary">
+                      {c.label}
+                      <span className={`w-2 h-2 rounded-full ${c.dot}`} />
                     </div>
-                    <code className="block text-[10.5px] text-text-muted mt-1 truncate">{s.sql}</code>
+                    <div className={`text-[28px] font-semibold mt-1 ${c.tone ?? 'text-text-primary'}`}>
+                      {n(c.value)}
+                    </div>
+                    <div className="text-[12px] text-text-muted">{c.sub}</div>
                   </div>
                 ))}
               </div>
-            </>
-          ) : (
-            <>
-              <div className="flex items-start gap-3">
-                <div className="flex-1 min-w-0">
-                  <h2 className="text-[16px] font-medium text-text-primary truncate">
-                    {selected.name}
-                  </h2>
-                  <p className="text-[12px] text-text-muted mt-1">
-                    Fills <span className="text-text-secondary">{targetLabel(selected)}</span>
-                    {` · ${selected.step_count} cleaning step(s) · ${selected.rules.length} rule(s)`}
-                    {selected.targets[0]?.dedupe_key.length
-                      ? ` · duplicates checked on ${selected.targets[0].dedupe_key.join(' + ')}`
-                      : ' · no duplicate check'}
-                    {selected.auto_land ? ' · adds rows without asking' : ''}
-                    {selected.email_enabled ? ' · receives email' : ''}
-                  </p>
-                </div>
-                <button
-                  className={btn}
-                  onClick={() => {
-                    setDraft(draftFrom(selected));
-                    setEditing(!editing);
-                  }}
-                >
-                  {editing ? 'Close setup' : 'Edit setup'}
-                </button>
-              </div>
+            )}
 
-              {editing ? (
-                <div className="mt-5 border border-border rounded-xl px-4 py-4">
-                  <SetupForm
-                    draft={draft}
-                    setDraft={setDraft}
-                    sheets={sheets}
-                    stepCount={selected.step_count}
-                    incomingColumns={runs[0]?.report?.incoming_columns}
-                    sampleSheetId={runs[0]?.staging_sheet_id}
-                    emailAddress={selected.email_address}
-                    mailboxConfigured={mailboxConfigured}
-                  />
-                  <div className="flex gap-2 mt-5">
-                    <button
-                      className={btnPrimary}
-                      disabled={saving || !draft.name.trim() || !draft.targetSheetId}
-                      onClick={save}
+            {/* Waiting for you */}
+            {summary && summary.waiting_runs.length > 0 && (
+              <div id="waiting" className="mt-6 bg-white border border-border rounded-xl overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-border">
+                  <div className="text-[14px] font-semibold text-text-primary">Waiting for you</div>
+                  <div className="text-[12px] text-text-muted">Nothing below has changed your sheets yet</div>
+                </div>
+                {summary.waiting_runs.map((r) => (
+                  <div key={r.id} className="flex items-center gap-4 px-5 py-3.5 border-t border-border first:border-t-0">
+                    <span
+                      className={`text-[11px] font-medium rounded-full px-2.5 py-1 ${
+                        r.held ? 'bg-accent-amber-bg text-accent-amber-text' : 'bg-brand-light text-brand-text'
+                      }`}
                     >
-                      {saving ? 'Saving…' : 'Save setup'}
-                    </button>
-                    <button className={btn} onClick={() => setEditing(false)}>
-                      Cancel
+                      {r.held ? 'Held' : 'Ready'}
+                    </span>
+                    <div className="flex-1 min-w-0">
+                      <div className="text-[13px] font-medium text-text-primary truncate">
+                        {r.workflow_name} · {r.source_filename}
+                      </div>
+                      <div className="text-[12px] text-text-secondary">
+                        {rowsN(r.landing)} ready to add
+                        {r.duplicates ? ` · ${n(r.duplicates)} already there` : ''}
+                        {r.held ? ` · ${n(r.held)} held back` : ''} · {r.from_email ? 'by email' : 'dropped in'},{' '}
+                        {when(r.created_at)}
+                      </div>
+                    </div>
+                    <button className={btn} onClick={() => navigate(`/workflows/${r.workflow_id}`)}>
+                      Review
                     </button>
                   </div>
+                ))}
+              </div>
+            )}
+
+            {/* All workflows */}
+            <div className="mt-6 bg-white border border-border rounded-xl overflow-hidden">
+              <div className="grid grid-cols-[minmax(0,1fr)_200px_240px_70px_36px] gap-4 px-5 py-2.5 bg-primary text-[11px] font-semibold tracking-[0.04em] text-text-muted uppercase">
+                <span>Workflow</span>
+                <span>Fills</span>
+                <span>Last run</span>
+                <span className="text-right">Runs</span>
+                <span />
+              </div>
+              {loading ? (
+                <div className="px-5 py-6 text-[13px] text-text-muted">Loading…</div>
+              ) : pipelines.length === 0 ? (
+                <div className="px-6 py-12 text-center">
+                  <WorkflowIcon size={26} className="mx-auto text-text-muted" />
+                  <div className="text-[15px] font-medium text-text-primary mt-3">No workflows yet</div>
+                  <div className="text-[13px] text-text-secondary mt-1">
+                    Create one to have files checked and added to a sheet as they arrive.
+                  </div>
+                  <button onClick={startNew} className={`${btnPrimary} mt-4`}>
+                    New workflow
+                  </button>
                 </div>
               ) : (
-                <>
-                  <div
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setDragOver(true);
-                    }}
-                    onDragLeave={() => setDragOver(false)}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      setDragOver(false);
-                      send(e.dataTransfer.files?.[0]);
-                    }}
-                    onClick={() => !uploading && fileRef.current?.click()}
-                    className={`mt-5 border border-dashed rounded-xl px-4 py-7 text-center cursor-pointer transition-colors ${
-                      dragOver ? 'border-accent-green bg-accent-green-light' : 'border-border hover:bg-primary'
-                    }`}
-                  >
-                    <Upload size={16} className="mx-auto text-text-muted" />
-                    <div className="text-[12.5px] text-text-primary mt-2">
-                      {uploading ? 'Reading the file…' : 'Drop a file here, or click to choose one'}
+                pipelines.map((w) => {
+                  const last = summary?.per_workflow[w.id]?.last_run;
+                  const st = last ? STATUS[last.status] ?? STATUS.staged : null;
+                  return (
+                    <div
+                      key={w.id}
+                      onClick={() => navigate(`/workflows/${w.id}`)}
+                      className="group grid grid-cols-[minmax(0,1fr)_200px_240px_70px_36px] gap-4 items-center px-5 py-3.5 border-t border-border first:border-t-0 cursor-pointer hover:bg-primary/60"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-[13.5px] font-medium text-text-primary group-hover:text-brand truncate">
+                          {w.name}
+                        </div>
+                        <div className="text-[12px] text-text-muted truncate">
+                          {sourceLine(w)} · {w.rules.length} rule{w.rules.length === 1 ? '' : 's'}
+                        </div>
+                      </div>
+                      <div className="min-w-0">
+                        <span className="inline-block max-w-full truncate text-[12px] bg-primary border border-border rounded-md px-2 py-0.5 text-text-secondary">
+                          {targetSheet(w)?.label.split(' / ').pop() ?? 'missing sheet'}
+                        </span>
+                      </div>
+                      <div className="min-w-0">
+                        {last && st ? (
+                          <>
+                            <span className={`text-[11px] font-medium rounded-full px-2.5 py-0.5 ${st.cls}`}>
+                              {st.label}
+                            </span>
+                            <div className="text-[12px] text-text-muted mt-1 truncate">
+                              {when(last.created_at)}
+                              {last.status === 'ready' && ` · ${rowsN(last.landing)} to add`}
+                              {(last.status === 'landed' || last.status === 'needs_review') &&
+                                ` · ${n(last.added)} added`}
+                              {last.held ? ` · ${n(last.held)} held` : ''}
+                            </div>
+                          </>
+                        ) : (
+                          <span className="text-[12px] text-text-muted">Nothing received yet</span>
+                        )}
+                      </div>
+                      <div className="text-[13px] text-text-secondary text-right">{n(w.run_count)}</div>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          remove(w);
+                        }}
+                        className="opacity-0 group-hover:opacity-100 p-1.5 rounded-md text-text-muted hover:text-accent-red-text hover:bg-accent-red-bg"
+                        title="Delete workflow"
+                      >
+                        <Trash2 size={14} />
+                      </button>
                     </div>
-                    <div className="text-[11px] text-text-muted mt-0.5">
-                      .csv, .xlsx, .xls, .pdf or an image. A PDF takes around 20 seconds.{' '}
-                      {selected.auto_land
-                        ? 'Its rows are added to the sheet straight away.'
-                        : 'Nothing is added to the sheet until you confirm.'}
-                    </div>
-                    <input
-                      ref={fileRef}
-                      type="file"
-                      accept=".csv,.xlsx,.xls,.pdf,.png,.jpg,.jpeg,.webp"
-                      className="hidden"
-                      onChange={(e) => send(e.target.files?.[0])}
-                    />
-                  </div>
+                  );
+                })
+              )}
+            </div>
 
-                  {selected.email_enabled && (
+            {replays.length > 0 && (
+              <div className="mt-6">
+                <div className="text-[13px] font-semibold text-text-primary">Saved cleaning steps</div>
+                <div className="text-[12px] text-text-muted mb-2">
+                  Run these from a sheet's Workflows button.
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {replays.map((w) => (
+                    <button
+                      key={w.id}
+                      onClick={() => navigate(`/workflows/${w.id}`)}
+                      className="flex items-center gap-1.5 text-[12.5px] bg-white border border-border rounded-lg px-3 py-1.5 text-text-secondary hover:border-brand"
+                    >
+                      <Repeat size={13} /> {w.name} · {w.step_count} step{w.step_count === 1 ? '' : 's'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </>
+        ) : selected.kind === 'replay' ? (
+          /* ── A saved set of steps ─────────────────────────────────────── */
+          <>
+            <div className="text-[12.5px] text-text-muted mb-1">
+              <button onClick={() => navigate('/workflows')} className="hover:text-text-primary">
+                Workflows
+              </button>
+              <span className="mx-1.5">›</span>
+              <span className="text-text-secondary">{selected.name}</span>
+            </div>
+            <h1 className="text-[26px] font-semibold text-text-primary">{selected.name}</h1>
+            <p className="text-[13.5px] text-text-secondary mt-1 mb-5">
+              A saved set of cleaning steps
+              {selected.source_sheet_name ? `, from ${selected.source_sheet_name}` : ''}. To run it,
+              open a sheet and use its Workflows button.
+            </p>
+            <div className="bg-white border border-border rounded-xl overflow-hidden">
+              {selected.steps.map((s, i) => (
+                <div key={i} className="px-5 py-3 border-t border-border first:border-t-0">
+                  <div className="text-[13px] text-text-primary">
+                    {i + 1}. {s.purpose}
+                  </div>
+                  <code className="block text-[11px] text-text-muted mt-1 truncate">{s.sql}</code>
+                </div>
+              ))}
+            </div>
+          </>
+        ) : (
+          /* ── A workflow's home ────────────────────────────────────────── */
+          <>
+            <div className="text-[12.5px] text-text-muted mb-1">
+              <button onClick={() => navigate('/workflows')} className="hover:text-text-primary">
+                Workflows
+              </button>
+              <span className="mx-1.5">›</span>
+              <span className="text-text-secondary">{selected.name}</span>
+            </div>
+            <div className="flex items-center gap-3">
+              <h1 className="text-[26px] font-semibold text-text-primary truncate">{selected.name}</h1>
+              {selected.email_enabled && (
+                <span className="text-[11px] font-medium bg-accent-green-light text-accent-green-text rounded-full px-2.5 py-1">
+                  Receives email
+                </span>
+              )}
+              <div className="flex-1" />
+              <button
+                className={btn}
+                onClick={() => {
+                  setDraft(draftFrom(selected));
+                  setEditing(!editing);
+                }}
+              >
+                {editing ? 'Close setup' : 'Edit setup'}
+              </button>
+              <button
+                onClick={() => remove(selected)}
+                className="p-2 rounded-md text-text-muted hover:text-accent-red-text hover:bg-accent-red-bg"
+                title="Delete workflow"
+              >
+                <Trash2 size={15} />
+              </button>
+            </div>
+
+            {/* 1 · 2 · 3 */}
+            <div className="mt-5 grid grid-cols-1 md:grid-cols-3 gap-3">
+              {[
+                {
+                  icon: selected.email_enabled ? Mail : Upload,
+                  title: selected.email_enabled ? 'Files arrive by email' : 'You drop in a file',
+                  sub: selected.email_enabled && selected.allowed_senders.length
+                    ? `from ${selected.allowed_senders.join(', ')} — or drop one in`
+                    : 'Excel, CSV, PDF or a photo',
+                },
+                {
+                  icon: ShieldCheck,
+                  title: 'SheetAI checks it',
+                  sub: `${selected.rules.length} rule${selected.rules.length === 1 ? '' : 's'}${
+                    selected.targets[0]?.dedupe_key.length
+                      ? ` · duplicates on ${selected.targets[0].dedupe_key.join(' + ')}`
+                      : ''
+                  } · anything wrong is held back`,
+                },
+                {
+                  icon: FileSpreadsheet,
+                  title: selected.auto_land
+                    ? `It goes into ${targetSheet(selected)?.label.split(' / ').pop() ?? 'the sheet'}`
+                    : `You approve, it goes into ${targetSheet(selected)?.label.split(' / ').pop() ?? 'the sheet'}`,
+                  sub: targetSheet(selected) ? 'Open the sheet' : 'This sheet no longer exists',
+                  link: targetSheet(selected)
+                    ? `/projects/${targetSheet(selected)!.projectId}/sheets/${targetSheet(selected)!.id}`
+                    : undefined,
+                },
+              ].map((s, i) => (
+                <div key={i} className="flex items-start gap-3 bg-white border border-border rounded-xl px-4 py-3.5">
+                  <span className="w-7 h-7 rounded-full bg-brand-light text-brand-text text-[12px] font-semibold flex items-center justify-center shrink-0">
+                    {i + 1}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-[13px] font-medium text-text-primary">
+                      <s.icon size={14} className="text-text-muted" /> {s.title}
+                    </div>
+                    {s.link ? (
+                      <button onClick={() => navigate(s.link!)} className="text-[12px] text-brand hover:underline">
+                        {s.sub} →
+                      </button>
+                    ) : (
+                      <div className="text-[12px] text-text-muted truncate">{s.sub}</div>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="mt-5">{errorBox}</div>
+
+            {editing ? (
+              <div className="bg-white border border-border rounded-xl p-6">
+                <SetupForm
+                  draft={draft}
+                  setDraft={setDraft}
+                  sheets={sheets}
+                  stepCount={selected.step_count}
+                  incomingColumns={runs[0]?.report?.incoming_columns}
+                  sampleSheetId={runs[0]?.staging_sheet_id}
+                  emailAddress={selected.email_address}
+                  mailboxConfigured={mailboxConfigured}
+                />
+                <div className="flex gap-2 mt-5">
+                  <button
+                    className={btnPrimary}
+                    disabled={saving || !draft.name.trim() || !draft.targetSheetId}
+                    onClick={save}
+                  >
+                    {saving ? 'Saving…' : 'Save setup'}
+                  </button>
+                  <button className={btn} onClick={() => setEditing(false)}>
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                {/* The one thing waiting, front and centre */}
+                {waitingRun && (() => {
+                  const t = waitingRun.report?.targets?.[0];
+                  const failing = (waitingRun.report?.rules ?? []).filter((r) => r.failing > 0);
+                  return (
+                    <div className="bg-accent-amber-bg/50 border border-accent-amber-text/30 rounded-xl px-6 py-5">
+                      <div className="flex items-start gap-3">
+                        <div className="flex-1">
+                          <div className="text-[18px] font-semibold text-text-primary">
+                            {t && t.landing > 0
+                              ? `${rowsN(t.landing)} ready to add to ${t.sheet_name}`
+                              : 'Nothing in this file can be added yet'}
+                          </div>
+                          <div className="text-[12px] text-text-muted mt-0.5">
+                            {waitingRun.source_filename} · arrived {when(waitingRun.created_at)}
+                          </div>
+                        </div>
+                      </div>
+                      <ul className="mt-3 space-y-1.5 text-[13.5px] text-text-primary">
+                        {t && t.landing > 0 && (
+                          <li className="flex items-center gap-2">
+                            <span className="w-2 h-2 rounded-full bg-accent-green" />
+                            {rowsN(t.landing)} look{t.landing === 1 ? 's' : ''} good
+                          </li>
+                        )}
+                        {t && t.duplicates > 0 && (
+                          <li className="flex items-center gap-2">
+                            <span className="w-2 h-2 rounded-full bg-text-muted" />
+                            {rowsN(t.duplicates)} already in {t.sheet_name} — skipped
+                          </li>
+                        )}
+                        {failing.map((r) => (
+                          <li key={r.name} className="flex items-center gap-2">
+                            <span className="w-2 h-2 rounded-full bg-accent-amber-text" />
+                            {rowsN(r.failing)} {r.severity === 'warn' ? 'flagged' : 'held back'} — {r.name}
+                          </li>
+                        ))}
+                      </ul>
+                      <div className="flex items-center gap-2 mt-4">
+                        <button
+                          className="h-10 px-4 rounded-lg bg-brand text-white text-[13px] font-medium hover:bg-brand-hover disabled:opacity-40"
+                          disabled={landing || !t || t.landing === 0}
+                          onClick={landWaiting}
+                        >
+                          {landing ? 'Adding…' : `Add ${rowsN(t?.landing)} to ${t?.sheet_name ?? 'the sheet'}`}
+                        </button>
+                        <button
+                          className="h-10 px-4 rounded-lg border border-border bg-white text-[13px] text-text-secondary hover:bg-hover"
+                          onClick={() => {
+                            setTab('happened');
+                            setTimeout(
+                              () =>
+                                document
+                                  .getElementById(`run-${waitingRun.id}`)
+                                  ?.scrollIntoView({ behavior: 'smooth', block: 'center' }),
+                              50
+                            );
+                          }}
+                        >
+                          Look at them first
+                        </button>
+                        <span className="text-[12px] text-text-muted ml-1">Nothing is added until you click.</span>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Drop zone */}
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setDragOver(true);
+                  }}
+                  onDragLeave={() => setDragOver(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setDragOver(false);
+                    send(e.dataTransfer.files?.[0]);
+                  }}
+                  onClick={() => !uploading && fileRef.current?.click()}
+                  className={`mt-4 flex items-center gap-3 border border-dashed rounded-xl px-5 py-4 cursor-pointer transition-colors ${
+                    dragOver ? 'border-brand bg-brand-light' : 'border-border-input bg-white hover:bg-primary'
+                  }`}
+                >
+                  <Upload size={17} className="text-text-muted" />
+                  <span className="text-[13px] text-text-secondary">
+                    {uploading ? (
+                      'Reading the file… a PDF takes about 20 seconds.'
+                    ) : (
+                      <>
+                        Have a file yourself? Drop it here, or <span className="text-brand underline">choose one</span>.
+                        <span className="text-text-muted">
+                          {' '}
+                          .csv, .xlsx, .pdf or a photo ·{' '}
+                          {selected.auto_land ? 'rows are added straight away' : 'nothing is added until you confirm'}
+                        </span>
+                      </>
+                    )}
+                  </span>
+                  <input
+                    ref={fileRef}
+                    type="file"
+                    accept=".csv,.xlsx,.xls,.pdf,.png,.jpg,.jpeg,.webp"
+                    className="hidden"
+                    onChange={(e) => send(e.target.files?.[0])}
+                  />
+                </div>
+
+                {/* Tabs */}
+                <div className="mt-6 flex gap-6 border-b border-border">
+                  {[
+                    { id: 'happened' as const, label: 'What happened', count: runs.length },
+                    { id: 'checks' as const, label: 'What it checks', count: selected.rules.length },
+                    ...(selected.email_enabled ? [{ id: 'emails' as const, label: 'Emails', count: undefined }] : []),
+                  ].map((t) => (
+                    <button
+                      key={t.id}
+                      onClick={() => setTab(t.id)}
+                      className={`pb-2.5 -mb-px text-[13.5px] font-medium border-b-2 ${
+                        tab === t.id
+                          ? 'border-brand text-text-primary'
+                          : 'border-transparent text-text-muted hover:text-text-primary'
+                      }`}
+                    >
+                      {t.label}
+                      {t.count !== undefined && t.count > 0 && (
+                        <span className="ml-1.5 text-[11px] text-text-muted">{t.count}</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="mt-4">
+                  {tab === 'happened' &&
+                    (runs.length === 0 ? (
+                      <div className="text-[13px] text-text-muted py-6">
+                        Nothing has arrived yet. Files sent to this workflow will show here.
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-3">
+                        {runs.map((r) => (
+                          <div key={r.id} id={`run-${r.id}`}>
+                            <RunCard
+                              run={r}
+                              onChanged={(next) => {
+                                replaceRun(next);
+                                loadSummary();
+                              }}
+                              sheetUrl={(id) => {
+                                const sheet = sheets.find((x) => x.id === id);
+                                return sheet ? `/projects/${sheet.projectId}/sheets/${id}` : null;
+                              }}
+                              onRemoved={() => setRuns((prev) => prev.filter((x) => x.id !== r.id))}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    ))}
+
+                  {tab === 'checks' && (
+                    <div className="bg-white border border-border rounded-xl overflow-hidden">
+                      {selected.targets[0]?.dedupe_key.length ? (
+                        <div className="px-5 py-3.5 border-b border-border">
+                          <div className="text-[13.5px] text-text-primary">
+                            Skip a row if its {selected.targets[0].dedupe_key.join(' + ')} is already in{' '}
+                            {targetSheet(selected)?.label.split(' / ').pop() ?? 'the sheet'}, or appears twice in one file
+                          </div>
+                          <div className="text-[12px] text-text-muted">Duplicate check</div>
+                        </div>
+                      ) : null}
+                      {selected.rules.length === 0 && !selected.targets[0]?.dedupe_key.length ? (
+                        <div className="px-5 py-6 text-[13px] text-text-muted">
+                          No checks yet. Add them in Edit setup — describe each in plain English.
+                        </div>
+                      ) : (
+                        selected.rules.map((r) => {
+                          const last = runs[0]?.report?.rules?.find((x) => x.name === r.name);
+                          return (
+                            <div key={r.id ?? r.name} className="px-5 py-3.5 border-t border-border first:border-t-0 flex items-start gap-4">
+                              <div className="flex-1 min-w-0">
+                                <div className="text-[13.5px] text-text-primary">{r.text || r.name}</div>
+                                <code className="block text-[11px] text-text-muted mt-1 truncate">{r.predicate_sql}</code>
+                              </div>
+                              <span className="text-[11px] text-text-muted whitespace-nowrap">
+                                {r.severity === 'warn' ? 'Only reports' : 'Holds the row'}
+                              </span>
+                              {last && (
+                                <span
+                                  className={`text-[11px] font-medium rounded-full px-2.5 py-0.5 whitespace-nowrap ${
+                                    last.failing
+                                      ? 'bg-accent-amber-bg text-accent-amber-text'
+                                      : 'bg-accent-green-light text-accent-green-text'
+                                  }`}
+                                  title="On the most recent file"
+                                >
+                                  {last.failing ? `Held ${n(last.failing)} last time` : 'Passed last time'}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+
+                  {tab === 'emails' && selected.email_enabled && (
                     <InboxPanel
                       workflow={selected}
                       runs={runs}
                       configured={mailboxConfigured}
-                      onRunsChanged={reloadRuns}
+                      onRunsChanged={() => {
+                        reloadRuns();
+                        loadSummary();
+                      }}
                     />
                   )}
-
-                  <h3 className="text-[12px] text-text-secondary mt-7 mb-2">Files sent to this workflow</h3>
-                  {runs.length === 0 ? (
-                    <div className="text-[12px] text-text-muted">None yet.</div>
-                  ) : (
-                    <div className="flex flex-col gap-2">
-                      {runs.map((r) => (
-                        <RunCard
-                          key={r.id}
-                          run={r}
-                          onChanged={replaceRun}
-                          sheetUrl={(id) => {
-                            const sheet = sheets.find((x) => x.id === id);
-                            return sheet ? `/projects/${sheet.projectId}/sheets/${id}` : null;
-                          }}
-                          onRemoved={() => setRuns((prev) => prev.filter((x) => x.id !== r.id))}
-                        />
-                      ))}
-                    </div>
-                  )}
-                </>
-              )}
-            </>
-          )}
-        </div>
+                </div>
+              </>
+            )}
+          </>
+        )}
       </div>
     </div>
   );

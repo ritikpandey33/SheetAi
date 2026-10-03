@@ -94,6 +94,7 @@ export const SheetPage = () => {
   // current.
   const [scanKey, setScanKey] = useState(0);
   const [showWorkflows, setShowWorkflows] = useState(false);
+  const [sheetMenu, setSheetMenu] = useState(false);
   // A finding's Fix button fills the composer. The nonce lets the same finding
   // be clicked twice.
   const [chatPrefill, setChatPrefill] = useState<
@@ -386,27 +387,65 @@ export const SheetPage = () => {
     <div className="flex flex-1 min-h-0 w-full flex-col bg-white">
       {/* Top header bar for the sheet */}
       <div className="h-12 border-b border-border flex items-center px-4 justify-between bg-white shrink-0 shadow-sm z-10">
-        <div className="flex items-center gap-3 min-w-0">
-          {/* In focus mode this bar is the ONLY navigation left on screen, so
-              the breadcrumb has to actually go somewhere. */}
+        <div className="flex items-center gap-1.5 min-w-0 text-[13px]">
+          {/* Breadcrumb. In focus mode this bar is the ONLY navigation left on
+              screen, so every part of it leaves focus mode on the way out. */}
           <button
             onClick={() => {
-              if (!focusMode) return;
               setFocusMode(false);
               navigate('/');
             }}
-            disabled={!focusMode}
-            className={`text-[13px] font-medium text-text-primary bg-hover px-2 py-1 rounded-md shrink-0 ${
-              focusMode ? 'hover:bg-border cursor-pointer' : 'cursor-default'
-            }`}
-            title={focusMode ? 'Leave focus mode and go to projects' : undefined}
+            className="text-text-muted hover:text-text-primary shrink-0"
           >
-            {focusMode ? '← ' : ''}{projectName}
+            Projects
           </button>
-          <span className="text-border-input">/</span>
-          <span className="text-[13px] font-medium text-text-secondary truncate">
-            {sheetName}
-          </span>
+          <span className="text-text-muted">›</span>
+          <button
+            onClick={() => {
+              setFocusMode(false);
+              navigate(`/projects/${projectId}`);
+            }}
+            className="text-text-muted hover:text-text-primary truncate max-w-[200px]"
+          >
+            {projectName}
+          </button>
+          <span className="text-text-muted">›</span>
+          {/* Jump to another sheet in the same project without going back. */}
+          <div className="relative min-w-0">
+            <button
+              onClick={() => setSheetMenu((o) => !o)}
+              className="flex items-center gap-1 font-medium text-text-primary hover:bg-hover rounded-md px-1.5 py-1 min-w-0"
+              title="Switch sheet"
+            >
+              <span className="truncate max-w-[380px]">{sheetName}</span>
+              {(project?.sheets?.length ?? 0) > 1 && (
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" className="shrink-0 text-text-muted">
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              )}
+            </button>
+            {sheetMenu && (project?.sheets?.length ?? 0) > 1 && (
+              <>
+                <div className="fixed inset-0 z-40" onClick={() => setSheetMenu(false)} />
+                <div className="absolute left-0 top-9 z-50 bg-white border border-border rounded-lg shadow-lg py-1 min-w-[260px] max-h-80 overflow-y-auto">
+                  {project!.sheets.map((s) => (
+                    <button
+                      key={s.id}
+                      onClick={() => {
+                        setSheetMenu(false);
+                        navigate(`/projects/${projectId}/sheets/${s.id}`);
+                      }}
+                      className={`block w-full text-left px-3 py-2 text-[12.5px] truncate hover:bg-hover ${
+                        s.id === sheetId ? 'text-brand font-medium' : 'text-text-primary'
+                      }`}
+                    >
+                      {s.name}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
         </div>
         <div className="flex items-center gap-3 shrink-0">
           {/* Focus mode: hide the projects panel and the top nav so the grid

@@ -306,3 +306,40 @@ export const allowSender = async (messageId: string): Promise<InboundMessage> =>
 
 export const processAttachment = async (messageId: string, index: number): Promise<InboundMessage> =>
   (await api.post(`/api/inbox/messages/${messageId}/attachments/${index}/process`)).data;
+
+/** Counts across all of the user's workflows, for the frame and the overview. */
+export interface RunBrief {
+  id: string;
+  workflow_id: string;
+  workflow_name?: string;
+  status: RunStatus;
+  source_filename: string | null;
+  created_at: string | null;
+  landing: number;
+  held: number;
+  duplicates: number;
+  added: number;
+  error: string | null;
+  from_email: boolean;
+}
+
+export interface WorkflowsSummary {
+  per_workflow: Record<string, { runs: number; last_run: RunBrief }>;
+  /** Newest first. */
+  waiting_runs: RunBrief[];
+  workflows: number;
+  active: number;
+  /** Runs waiting for the user to look at the counts and add the rows. */
+  waiting: number;
+  /** Measured over the last 7 days. */
+  week: {
+    files: number;
+    rows_added: number;
+    rows_held: number;
+    duplicates: number;
+    failed: number;
+  };
+}
+
+export const workflowsSummary = async (): Promise<WorkflowsSummary> =>
+  (await api.get('/api/workflows/summary')).data;

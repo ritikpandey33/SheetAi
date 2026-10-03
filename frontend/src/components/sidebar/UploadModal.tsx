@@ -77,12 +77,16 @@ export const UploadModal = ({ isOpen, onClose, projectId }: UploadModalProps) =>
 
       console.log("Upload success:", response.data);
       setSelectedFile(null);
-      // Refresh the projects store so the new file appears in the sidebar
-      // immediately AND ProjectList's status-polling effect picks it up —
+      // Refresh the projects store so the new file appears immediately AND the
+      // project page's status polling picks it up —
       // without this the file (and the eventual "Tables Detected" modal)
       // only shows after a manual page refresh.
       await fetchProjects();
       onClose();
+      // The project page is where a PDF's parse status is followed and its
+      // "select tables" step appears, so land there rather than wherever the
+      // upload started.
+      navigate(`/projects/${projectId}`);
     } catch (err: any) {
       console.error("Upload error:", err);
       if (err instanceof SpreadsheetImportError) {

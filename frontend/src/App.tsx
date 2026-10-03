@@ -3,7 +3,8 @@ import { useEffect } from 'react';
 import { LoginPage } from './pages/LoginPage';
 import { RegisterPage } from './pages/RegisterPage';
 import { SheetPage } from './pages/SheetPage';
-import { DashboardPage } from './pages/DashboardPage';
+import { ProjectsPage } from './pages/ProjectsPage';
+import { ProjectPage } from './pages/ProjectPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { WorkflowsPage } from './pages/WorkflowsPage';
 import { ProtectedRoute } from './components/ProtectedRoute';
@@ -31,16 +32,26 @@ function App() {
         <Route path="/login" element={<LoginPage />} />
         <Route path="/register" element={<RegisterPage />} />
         
-        {/* Dashboard Route */}
-        <Route 
-          path="/" 
+        {/* Projects: the home screen, then one project */}
+        <Route
+          path="/"
           element={
             <ProtectedRoute>
               <Layout>
-                <DashboardPage />
+                <ProjectsPage />
               </Layout>
             </ProtectedRoute>
-          } 
+          }
+        />
+        <Route
+          path="/projects/:projectId"
+          element={
+            <ProtectedRoute>
+              <Layout>
+                <ProjectPage />
+              </Layout>
+            </ProtectedRoute>
+          }
         />
 
         {/* Sheet Route */}

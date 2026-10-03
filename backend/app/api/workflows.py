@@ -152,6 +152,74 @@ async def list_workflows(
     return {"workflows": [_view(w) for w in rows]}
 
 
+@router.get("/summary")
+async def workflows_summary(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Counts for the frame and the overview, measured from runs — never
+    estimated. "This week" is the last 7 days."""
+    from datetime import datetime, timedelta
+
+    flows = (
+        await db.execute(select(Workflow).where(Workflow.user_id == current_user.id))
+    ).scalars().all()
+    runs = (
+        await db.execute(select(WorkflowRun).where(WorkflowRun.user_id == current_user.id))
+    ).scalars().all()
+    since = datetime.utcnow() - timedelta(days=7)
+    recent = [r for r in runs if r.created_at and r.created_at >= since]
+
+    def landed_rows(r):
+        return sum(int(e.get("rows") or 0) for e in (r.landed or []))
+
+    def report_sum(r, key):
+        return sum(int(t.get(key) or 0) for t in ((r.report or {}).get("targets") or []))
+
+    by_flow: dict = {}
+    for r in sorted(runs, key=lambda r: r.created_at or since):
+        by_flow.setdefault(str(r.workflow_id), []).append(r)
+
+    def brief(r):
+        return {
+            "id": str(r.id),
+            "workflow_id": str(r.workflow_id),
+            "status": r.status,
+            "source_filename": r.source_filename,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+            "landing": report_sum(r, "landing"),
+            "held": int((r.report or {}).get("held") or 0),
+            "duplicates": report_sum(r, "duplicates"),
+            "added": landed_rows(r),
+            "error": r.error,
+            "from_email": bool(r.inbound_message_id),
+        }
+
+    names = {str(w.id): w.name for w in flows}
+    waiting_runs = [
+        {**brief(r), "workflow_name": names.get(str(r.workflow_id), "")}
+        for r in sorted(runs, key=lambda r: r.created_at or since, reverse=True)
+        if r.status == "ready"
+    ]
+
+    return {
+        "per_workflow": {
+            wid: {"runs": len(rs), "last_run": brief(rs[-1])} for wid, rs in by_flow.items()
+        },
+        "waiting_runs": waiting_runs[:20],
+        "workflows": len(flows),
+        "active": sum(1 for w in flows if w.kind == "pipeline"),
+        "waiting": sum(1 for r in runs if r.status == "ready"),
+        "week": {
+            "files": len(recent),
+            "rows_added": sum(landed_rows(r) for r in recent),
+            "rows_held": sum(int((r.report or {}).get("held") or 0) for r in recent),
+            "duplicates": sum(report_sum(r, "duplicates") for r in recent),
+            "failed": sum(1 for r in recent if r.status == "failed"),
+        },
+    }
+
+
 @router.delete("/{workflow_id}")
 async def delete_workflow(
     workflow_id: UUID,
