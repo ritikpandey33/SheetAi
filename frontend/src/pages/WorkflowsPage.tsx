@@ -575,6 +575,10 @@ const SetupForm = ({
   );
 };
 
+const n = (v: number | undefined) => (v ?? 0).toLocaleString();
+/** "1 row", "3 rows". */
+const rowsN = (v: number | undefined) => `${n(v)} ${(v ?? 0) === 1 ? 'row' : 'rows'}`;
+
 // ── Email received by a workflow ─────────────────────────────────────────────
 
 const OUTCOME: Record<string, { label: string; cls: string }> = {
@@ -590,11 +594,15 @@ const OUTCOME: Record<string, { label: string; cls: string }> = {
 const InboxPanel = ({
   workflow,
   configured,
+  runs,
   onRunsChanged,
 }: {
   workflow: Workflow;
   configured: boolean;
   onRunsChanged: () => void;
+  /** The workflow's runs, so each attachment can say what became of it NOW —
+   *  the status saved on the message is only what it was when it arrived. */
+  runs: WorkflowRun[];
 }) => {
   const [messages, setMessages] = useState<InboundMessage[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
@@ -694,6 +702,7 @@ const InboxPanel = ({
                           {a.filename}
                         </span>
                         <span className={`font-medium ${o.cls}`}>{o.label}</span>
+                        {a.run_id && <RunNote run={runs.find((r) => r.id === a.run_id)} />}
                         <span className="text-text-muted truncate flex-1" title={a.reason}>
                           {a.reason}
                         </span>
@@ -721,6 +730,33 @@ const InboxPanel = ({
   );
 };
 
+/** One line on what a run from an email attachment came to. */
+const RunNote = ({ run }: { run?: WorkflowRun }) => {
+  if (!run) return null;
+  const t = run.report?.targets?.[0];
+  const held = run.report?.held ?? 0;
+  let text = '';
+  let cls = 'text-text-secondary';
+  if (run.status === 'ready') {
+    text = t && t.landing > 0 ? `· ${rowsN(t.landing)} waiting for you to add` : '· nothing to add';
+    if (held) {
+      text += ` · ${n(held)} held by a rule`;
+      cls = 'text-[#8A5C00]';
+    }
+  } else if (run.status === 'landed') {
+    text = `· ${rowsN(run.landed.reduce((a, l) => a + l.rows, 0))} added`;
+  } else if (run.status === 'needs_review') {
+    text = `· added, ${n(held)} held by a rule`;
+    cls = 'text-[#8A5C00]';
+  } else if (run.status === 'failed') {
+    text = '· could not be added (see below)';
+    cls = 'text-[#8A2020]';
+  } else if (run.status === 'undone') {
+    text = '· undone';
+  }
+  return <span className={`whitespace-nowrap ${cls}`}>{text}</span>;
+};
+
 // ── One run ──────────────────────────────────────────────────────────────────
 
 const STATUS: Record<string, { label: string; cls: string }> = {
@@ -731,8 +767,6 @@ const STATUS: Record<string, { label: string; cls: string }> = {
   failed: { label: 'Failed', cls: 'bg-[#FDEAEA] text-[#8A2020]' },
   undone: { label: 'Undone', cls: 'bg-hover text-text-secondary' },
 };
-
-const n = (v: number | undefined) => (v ?? 0).toLocaleString();
 
 const RunCard = ({
   run,
@@ -784,7 +818,7 @@ const RunCard = ({
       </div>
       <div className="text-[11px] text-text-muted mt-0.5">
         {run.created_at ? new Date(`${run.created_at}Z`).toLocaleString() : ''}
-        {report.rows_in !== undefined && ` · ${n(report.rows_in)} rows in the file`}
+        {report.rows_in !== undefined && ` · ${rowsN(report.rows_in)} in the file`}
       </div>
 
       {run.error && (
@@ -800,7 +834,7 @@ const RunCard = ({
 
       {report.document && (
         <div className="text-[11.5px] text-text-secondary mt-2">
-          Read from the document: {n(report.document.rows_extracted)} row(s)
+          Read from the document: {rowsN(report.document.rows_extracted)}
           {report.document.unverified > 0 &&
             ` · ${n(report.document.unverified)} with a value not found in the document`}
           {report.document.rows_dropped > 0 &&
@@ -814,7 +848,7 @@ const RunCard = ({
           {(report.steps ?? [])
             .map((s) =>
               s.ok
-                ? `${s.purpose} (${s.is_schema_change ? 'columns changed' : `${n(s.rows_affected)} rows`})`
+                ? `${s.purpose} (${s.is_schema_change ? 'columns changed' : rowsN(s.rows_affected)})`
                 : `${s.purpose} (could not run)`
             )
             .join(' · ')}
@@ -824,8 +858,8 @@ const RunCard = ({
       {(report.targets ?? []).map((t) => (
         <div key={t.sheet_id} className="mt-2 border border-border rounded-md px-3 py-2">
           <div className="text-[12px] text-text-primary">
-            <span className="font-medium">{n(t.landing)}</span>{' '}
-            {landed ? 'rows added to' : 'rows will be added to'}{' '}
+            <span className="font-medium">{rowsN(t.landing)}</span>{' '}
+            {landed ? 'added to' : 'will be added to'}{' '}
             <span className="font-medium">{t.sheet_name}</span>
           </div>
           <div className="text-[11.5px] text-text-secondary mt-0.5">
@@ -833,7 +867,9 @@ const RunCard = ({
           </div>
           {landed && t.landing > 0 && (
             <div className="text-[11px] text-text-muted mt-0.5">
-              They are the last {n(t.landing)} rows of the sheet.
+              {t.landing === 1
+                ? 'It is the last row of the sheet.'
+                : `They are the last ${n(t.landing)} rows of the sheet.`}
             </div>
           )}
           {t.columns_empty.length > 0 && (
@@ -867,7 +903,7 @@ const RunCard = ({
               ? 'Adding…'
               : run.status === 'undone'
                 ? 'Add the rows again'
-                : `Add ${n(totalLanding)} rows`}
+                : `Add ${rowsN(totalLanding)}`}
           </button>
         )}
         {landed &&
@@ -1295,6 +1331,7 @@ export const WorkflowsPage = () => {
                   {selected.email_enabled && (
                     <InboxPanel
                       workflow={selected}
+                      runs={runs}
                       configured={mailboxConfigured}
                       onRunsChanged={reloadRuns}
                     />
