@@ -44,7 +44,7 @@ export const SideNav = ({ waiting }: { waiting: number }) => {
   return (
     <nav
       className={`shrink-0 bg-nav text-nav-text border-r border-nav-line flex flex-col transition-[width] duration-150 ${
-        collapsed ? 'w-[60px]' : 'w-[220px]'
+        collapsed ? 'w-[64px]' : 'w-[264px]'
       }`}
     >
       {!collapsed && (

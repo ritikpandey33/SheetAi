@@ -99,7 +99,7 @@ export const ProjectsPage = () => {
 
   return (
     <div className="flex-1 overflow-y-auto">
-      <div className="max-w-[1120px] mx-auto px-8 py-8">
+      <div className="px-9 py-7 max-w-[1680px]">
         <div className="text-[12.5px] text-text-muted mb-1">Projects</div>
         <div className="flex items-end gap-4">
           <div className="flex-1">
@@ -162,7 +162,7 @@ export const ProjectsPage = () => {
             </div>
           </div>
         ) : (
-          <div className="mt-6 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+          <div className="mt-6 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4">
             {sorted.map((p) => {
               const sheets = p.sheets || [];
               const feeds = feedsByProject[p.id] || [];

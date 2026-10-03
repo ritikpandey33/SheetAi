@@ -182,7 +182,7 @@ export const ProjectPage = () => {
 
   return (
     <div className="flex-1 overflow-y-auto">
-      <div className="max-w-[1120px] mx-auto px-8 py-8">
+      <div className="px-9 py-7 max-w-[1680px]">
         <div className="text-[12.5px] text-text-muted mb-1">
           <button onClick={() => navigate('/')} className="hover:text-text-primary">Projects</button>
           <span className="mx-1.5">›</span>

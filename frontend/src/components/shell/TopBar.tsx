@@ -9,6 +9,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { FileSpreadsheet, FolderClosed, LayoutGrid, LogOut, Search, Workflow } from 'lucide-react';
 import { useUserStore } from '../../stores/userStore';
+import { useUiStore } from '../../stores/uiStore';
 import { useProjectStore } from '../../stores/projectStore';
 import { inboxStatus, listWorkflows, type Workflow as WorkflowT } from '../../services/workflows';
 
@@ -29,6 +30,7 @@ const initials = (name: string) =>
 
 export const TopBar = () => {
   const { user, logout } = useUserStore();
+  const navCollapsed = useUiStore((s) => s.navCollapsed);
   const projects = useProjectStore((s) => s.projects);
   const navigate = useNavigate();
   const location = useLocation();
@@ -105,13 +107,18 @@ export const TopBar = () => {
   const displayName = user?.name || user?.email || '';
 
   return (
-    <header className="h-14 shrink-0 bg-nav text-nav-text flex items-center gap-4 px-4 border-b border-nav-line z-50">
-      {/* Brand */}
-      <button onClick={() => navigate('/')} className="flex items-center gap-2.5 min-w-[196px]">
+    <header className="h-14 shrink-0 bg-nav text-nav-text flex items-center gap-4 pr-4 border-b border-nav-line z-50">
+      {/* Brand — exactly as wide as the sidebar below it, so the two read as one column */}
+      <button
+        onClick={() => navigate('/')}
+        className={`flex items-center gap-2.5 h-full shrink-0 border-r border-nav-line ${
+          navCollapsed ? 'w-[64px] justify-center' : 'w-[264px] px-4'
+        }`}
+      >
         <span className="w-8 h-8 rounded-lg bg-brand flex items-center justify-center">
           <LayoutGrid size={16} className="text-white" />
         </span>
-        <span className="text-left leading-tight">
+        <span className={`text-left leading-tight ${navCollapsed ? 'hidden' : ''}`}>
           <span className="block text-[14px] font-semibold text-white">SheetAI</span>
           <span className="block text-[11px] text-nav-muted truncate max-w-[150px]">
             {onWorkflows ? 'Workflows' : 'Projects'}
