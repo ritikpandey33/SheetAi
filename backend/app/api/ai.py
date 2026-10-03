@@ -11,17 +11,18 @@ import uuid
 import re
 import json
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy import func
 from typing import Optional
 
-from app.db.session import get_db
+from app.db.session import get_db, AsyncSessionLocal
 from app.db.models import User, Sheet, ChatSession, ChatMessage
 from app.api.auth import get_current_user
 from app.ai.prompt_builder import build_prompt
-from app.ai.planner import call_gpt
+from app.ai.planner import call_gpt, OnEvent
 from app.ai.validators import validate_actions, SERVER_SIDE_TOOLS, FORMAT_ACTIONS
 from app.ai.product_help import get_product_help
 from app.ai.sheet_tools import render_attachments, render_profiles
@@ -208,6 +209,77 @@ async def ai_chat(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    return await _chat_turn(request, current_user, db)
+
+
+@router.post("/chat/stream")
+async def ai_chat_stream(
+    request: ChatRequest,
+    current_user: User = Depends(get_current_user),
+):
+    """The same turn as /chat, reported as it happens (server-sent events).
+
+    Events, one JSON object per `data:` line:
+      status   {text}               what the turn is doing now ("Running 2 queries…")
+      thinking {text, new_part?}    the model's reasoning summary, in pieces
+      text     {text}               the answer, in pieces
+      reset    {}                   drop the answer text streamed so far (a retry
+                                    or a tool round is starting; it was not the answer)
+      step     {text, detail?, ok}  a query or change that ran, with its outcome
+      done     {response}           the final ChatResponse — the authority; the
+                                    streamed text is replaced by its explanation
+      error    {status, detail}
+
+    The turn runs in its own task with its own DB session, and is NOT
+    cancelled if the browser goes away: a turn that has started writing must
+    finish recording what it wrote.
+    """
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def emit(event: dict) -> None:
+        await queue.put(event)
+
+    async def run() -> None:
+        try:
+            async with AsyncSessionLocal() as db:
+                result = await _chat_turn(request, current_user, db, emit)
+            await queue.put({"type": "done", "response": result.model_dump()})
+        except HTTPException as e:
+            await queue.put({"type": "error", "status": e.status_code, "detail": str(e.detail)})
+        except Exception as e:  # the stream must end with an answer, never hang
+            print(f"[ai] stream turn failed: {type(e).__name__}: {e}")
+            await queue.put({"type": "error", "status": 500, "detail": f"{type(e).__name__}: {e}"})
+        finally:
+            await queue.put(None)
+
+    task = asyncio.create_task(run())
+
+    async def body():
+        while True:
+            event = await queue.get()
+            if event is None:
+                break
+            yield f"data: {json.dumps(event, default=str)}\n\n"
+        await task
+
+    return StreamingResponse(
+        body(),
+        # text/event-stream is also what keeps GZipMiddleware from buffering it.
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+async def _chat_turn(
+    request: ChatRequest,
+    current_user: User,
+    db: AsyncSession,
+    on_event: Optional[OnEvent] = None,
+) -> ChatResponse:
+    async def emit(event: dict) -> None:
+        if on_event is not None:
+            await on_event(event)
+
     # 1. Validate sheet exists and belongs to user
     result = await db.execute(
         select(Sheet).where(Sheet.id == request.sheet_id, Sheet.user_id == current_user.id)
@@ -280,6 +352,7 @@ async def ai_chat(
 
     context_dict = None
     if sheet.base_file_url:
+        await emit({"type": "status", "text": "Reading the sheet…"})
         _con, base_cols, base_meta = await asyncio.to_thread(
             get_base_projection, sheet.base_file_url, base_headers, sheet.name,
             base_deltas, base_attachments,
@@ -326,8 +399,9 @@ async def ai_chat(
 
     # 6. Call GPT
     protocol_failed: Optional[str] = None
+    await emit({"type": "status", "text": "Thinking…"})
     try:
-        gpt_response = await call_gpt(messages)
+        gpt_response = await call_gpt(messages, on_event)
         # The planner degrades to wrapping the model's prose when the model
         # can't produce valid JSON. That is an acceptable ANSWER to a question
         # and a silent failure for a COMMAND — carry the marker so the turn is
@@ -384,12 +458,21 @@ async def ai_chat(
         if not tool_calls:
             break
 
+        n_queries = sum(
+            len(c.get("params", {}).get("queries") or []) for c in tool_calls
+            if c["name"] == "run_sql"
+        )
+        await emit({"type": "status", "text": (
+            f"Running {n_queries} {'query' if n_queries == 1 else 'queries'}…"
+            if n_queries else "Looking that up…"
+        )})
         results: list[str] = []
         for call in tool_calls:
             name, params = call["name"], call.get("params", {})
             try:
                 if name == "get_product_help":
                     output = get_product_help([params.get("topic", "")])
+                    await emit({"type": "step", "text": "Read SheetAI's help", "ok": True})
                 else:  # run_sql
                     queries = params.get("queries") or []
                     # One tool, both directions. A statement that mutates is
@@ -417,6 +500,17 @@ async def ai_chat(
                             base_attachments,
                         )
                         executed_sql.extend(records)
+                        for r in records:
+                            await emit({
+                                "type": "step",
+                                "text": r.get("purpose") or "query",
+                                "detail": (
+                                    r["error"] if r.get("error")
+                                    else f"{r['row_count']:,} row(s)" if r.get("row_count") is not None
+                                    else None
+                                ),
+                                "ok": not r.get("error"),
+                            })
                         parts.append(out)
 
                     for q in writes:
@@ -444,6 +538,8 @@ async def ai_chat(
                                     f"NO-OP — {purpose}: nothing matched, so "
                                     f"nothing was changed."
                                 )
+                                await emit({"type": "step", "text": purpose,
+                                            "detail": "nothing matched — no change", "ok": True})
                                 continue
                             # "matched" — SQL counts rows TOUCHED, not rows
                             # whose value differs. Saying "affected" reads as
@@ -472,7 +568,11 @@ async def ai_chat(
                                 "result": {"success": True, "detail": summary},
                             })
                             parts.append(f"OK — {summary}")
+                            await emit({"type": "step", "text": purpose,
+                                        "detail": f"changed — {count:,} row(s) matched", "ok": True})
                         except (UnsafeSQLError, WriteError) as e:
+                            await emit({"type": "step", "text": purpose,
+                                        "detail": f"refused: {e}", "ok": False})
                             applied.append(f"couldn't apply {purpose}: {e}")
                             write_outcomes.append({
                                 "name": "run_sql", "params": {"sql": stmt},
@@ -480,6 +580,8 @@ async def ai_chat(
                             })
                             parts.append(f"REJECTED — {e}")
                         except Exception as e:  # a write bug must not kill the turn
+                            await emit({"type": "step", "text": purpose,
+                                        "detail": f"failed: {e}", "ok": False})
                             applied.append(f"error applying {purpose}: {e}")
                             write_outcomes.append({
                                 "name": "run_sql", "params": {"sql": stmt},
@@ -508,8 +610,9 @@ async def ai_chat(
                 "truly required to answer. Respond in the usual JSON format."
             ),
         })
+        await emit({"type": "status", "text": "Reading the results…"})
         try:
-            gpt_response = await call_gpt(messages)
+            gpt_response = await call_gpt(messages, on_event)
             validated = validate_actions(gpt_response)
         except ValueError:
             # Follow-up call failed — degrade to serving the raw tool output
@@ -536,8 +639,9 @@ async def ai_chat(
                 "Return actions: []."
             ),
         })
+        await emit({"type": "status", "text": "Writing the answer…"})
         try:
-            gpt_response = await call_gpt(messages)
+            gpt_response = await call_gpt(messages, on_event)
             validated = validate_actions(gpt_response)
         except ValueError:
             validated = {

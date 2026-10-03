@@ -26,6 +26,8 @@ file, talk to it in plain English, get clean, queryable data back at any scale. 
 > **State of the code:** every sheet is a Parquet base file + delta log; the AI reads and writes
 > through `run_sql` (D22); the agentic layer is built on **pydantic-ai** (`app/ai/agent.py`),
 > not LangChain; formatting is stored as rules. The DB is at migration `d9a2c4e6b175`.
+> **Chat streams (D25):** `/api/ai/chat/stream`, thinking via OpenAI's Responses API;
+> verified end to end against the backend, not yet in a browser.
 > **Never verified in a browser:** the sheet-only toolbar button, the hide-sidebar button, the
 > restyled assistant panel (suggestions, context card) and the removed "Number stored as text"
 > marks (2026-10-03, later); drag-and-drop attachments, the `@` menu. The new app frame itself

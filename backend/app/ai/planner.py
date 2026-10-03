@@ -5,21 +5,38 @@ Sheet-chat planner model call. Two providers, both OpenAI-compatible:
   - openai: gpt-5-mini with reasoning_effort pinned to "minimal"
 Select via SHEET_AI_PROVIDER; override the model id via SHEET_AI_MODEL.
 No LangChain, no LangGraph — direct SDK only.
+
+STREAMING
+---------
+With `on_event`, the call streams: the model's thinking summary as it is
+written, then the answer text token by token. On OpenAI that needs the
+Responses API — Chat Completions never returns any of the reasoning, only the
+silence while it happens. DeepSeek runs with thinking disabled (see below), so
+there it streams the answer only. Parsing, retries and the degraded paths are
+identical either way: streaming changes when the user sees text, not what the
+turn does.
 """
 import os
 import json
+from typing import Awaitable, Callable, Optional
 from openai import AsyncOpenAI
 
 from app.ai.schemas import prepare
+from app.ai.stream_text import ExplanationStream
 from app.ai.validators import _normalize_actions
 
+# Receives {"type": "thinking" | "text" | "reset", ...} while a call streams.
+OnEvent = Callable[[dict], Awaitable[None]]
 
-async def call_gpt(messages: list[dict]) -> dict:
+
+async def call_gpt(messages: list[dict], on_event: Optional[OnEvent] = None) -> dict:
     """
     Send messages to the planner model and parse the JSON response.
 
     Args:
         messages: The messages array from prompt_builder
+        on_event: Optional. When given, the call streams and reports
+            thinking/answer text through it as they arrive.
 
     Returns:
         Parsed dict with 'explanation' and 'actions' keys
@@ -107,13 +124,18 @@ async def call_gpt(messages: list[dict]) -> dict:
         attempt_messages = messages if use_json_mode else messages + [{
             "role": "system", "content": nudge,
         }]
-        response = await client.chat.completions.create(
-            model=model,
-            messages=attempt_messages,
-            **({"response_format": {"type": "json_object"}} if use_json_mode else {}),
-            **extra,
-        )
-        raw_content = (response.choices[0].message.content or "").strip()
+        if on_event is None:
+            response = await client.chat.completions.create(
+                model=model,
+                messages=attempt_messages,
+                **({"response_format": {"type": "json_object"}} if use_json_mode else {}),
+                **extra,
+            )
+            raw_content = (response.choices[0].message.content or "").strip()
+        else:
+            raw_content = (await _stream_attempt(
+                client, provider, model, attempt_messages, use_json_mode, extra, on_event,
+            )).strip()
 
         # ── DEBUG: print raw response to backend terminal ──────────────
         print("\n" + "=" * 60)
@@ -177,6 +199,61 @@ async def call_gpt(messages: list[dict]) -> dict:
         }
 
     raise ValueError(f"Model returned unusable output after retry ({last_error})")
+
+
+async def _stream_attempt(
+    client, provider: str, model: str, messages: list[dict],
+    use_json_mode: bool, extra: dict, on_event: OnEvent,
+) -> str:
+    """One model call, streamed. Returns the full raw output, like the
+    non-streaming call's `message.content`."""
+    # Whatever an earlier attempt or round streamed is not this answer.
+    await on_event({"type": "reset"})
+    answer = ExplanationStream()
+    raw: list[str] = []
+
+    async def take(delta: str) -> None:
+        raw.append(delta)
+        shown = answer.feed(delta)
+        if shown:
+            await on_event({"type": "text", "text": shown})
+
+    if provider == "openai":
+        kwargs: dict = {"model": model, "input": messages, "stream": True, "store": False}
+        if "reasoning_effort" in extra:
+            # "auto" = the most detailed summary the model offers. A summary,
+            # not the raw chain of thought: OpenAI does not release that.
+            kwargs["reasoning"] = {"effort": extra["reasoning_effort"], "summary": "auto"}
+        if "temperature" in extra:
+            kwargs["temperature"] = extra["temperature"]
+        if use_json_mode:
+            kwargs["text"] = {"format": {"type": "json_object"}}
+        stream = await client.responses.create(**kwargs)
+        async for ev in stream:
+            kind = getattr(ev, "type", "")
+            if kind == "response.reasoning_summary_part.added":
+                await on_event({"type": "thinking", "text": "", "new_part": True})
+            elif kind == "response.reasoning_summary_text.delta":
+                await on_event({"type": "thinking", "text": ev.delta})
+            elif kind == "response.output_text.delta":
+                await take(ev.delta)
+            elif kind in ("response.failed", "error"):
+                err = getattr(getattr(ev, "response", None), "error", None) or getattr(ev, "message", "")
+                raise ValueError(f"{model} stream failed: {err}")
+    else:
+        stream = await client.chat.completions.create(
+            model=model,
+            messages=messages,
+            stream=True,
+            **({"response_format": {"type": "json_object"}} if use_json_mode else {}),
+            **extra,
+        )
+        async for chunk in stream:
+            if chunk.choices and chunk.choices[0].delta.content:
+                await take(chunk.choices[0].delta.content)
+
+    # The caller's debug print shows the raw output, as for a normal call.
+    return "".join(raw)
 
 
 def _parse_json_lenient(content: str):

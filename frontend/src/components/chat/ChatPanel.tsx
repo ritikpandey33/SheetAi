@@ -19,7 +19,18 @@
  * so attaching a file in one conversation can never leak into another.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, FileSpreadsheet, History, Plus, Sparkles } from 'lucide-react';
+import {
+  ArrowLeft,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  FileSpreadsheet,
+  History,
+  Plus,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { streamChat } from '../../services/chatStream';
 import type { ActionItem, ExecutionResult } from '../../services/commandExecutor';
 import api from '../../services/api';
 import { MarkdownMessage } from '../MarkdownMessage';
@@ -65,10 +76,23 @@ interface WriteRecord {
   is_schema_change?: boolean;
 }
 
+/** Something a reactive turn actually did — a query it ran, a change it made. */
+interface TraceStep {
+  text: string;
+  detail?: string | null;
+  ok: boolean;
+}
+
 interface ChatMsg {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  // ── Streaming (reactive turns) ───────────────────────────────────────────
+  live?: boolean; // still arriving
+  status?: string; // what the turn is doing right now
+  thinking?: string; // the model's reasoning summary
+  trace?: TraceStep[]; // queries and changes that ran
+  thoughtMs?: number; // time until the answer started
   plan?: string[]; // model's checklist for mutating/multi-step turns
   chips?: Chip[];
   sql?: ExecutedQuery[]; // queries run to answer this turn
@@ -149,6 +173,68 @@ const getDisplayText = (content: string): string => {
   const idx = content.indexOf(marker);
   if (idx !== -1) return content.slice(idx + marker.length).trim();
   return content;
+};
+
+/**
+ * The "Thinking" block above an answer: the model's reasoning summary and the
+ * queries/changes the turn ran. Open while it is happening, folded to one line
+ * once the answer starts — the answer is what was asked for.
+ */
+const ThinkingBlock = ({ msg }: { msg: ChatMsg }) => {
+  const [open, setOpen] = useState<boolean | null>(null);
+  const hasBody = !!msg.thinking?.trim() || (msg.trace?.length ?? 0) > 0;
+  // Until the user chooses: open while thinking, closed once the answer flows.
+  const isOpen = open ?? (!!msg.live && !msg.content);
+  const thinkingNow = !!msg.live && !msg.content;
+  if (!thinkingNow && !hasBody) return null;
+
+  const secs = msg.thoughtMs != null ? Math.max(1, Math.round(msg.thoughtMs / 1000)) : null;
+  const n = msg.trace?.length ?? 0;
+  const label = thinkingNow
+    ? msg.status || 'Thinking…'
+    : `Thought${secs ? ` for ${secs}s` : ''}${n ? ` · ${n} ${n === 1 ? 'step' : 'steps'}` : ''}`;
+
+  return (
+    <div className="mb-0.5">
+      <button
+        type="button"
+        onClick={() => hasBody && setOpen(!isOpen)}
+        className={`flex items-center gap-1 text-[11px] text-text-muted ${hasBody ? 'hover:text-text-primary' : 'cursor-default'}`}
+      >
+        {thinkingNow && (
+          <span className="w-2.5 h-2.5 rounded-full border-[1.5px] border-brand border-t-transparent animate-spin" />
+        )}
+        <span className={thinkingNow ? 'italic' : ''}>{label}</span>
+        {hasBody && (isOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />)}
+      </button>
+      {isOpen && hasBody && (
+        <div className="mt-1 border-l-2 border-border pl-2.5 flex flex-col gap-1.5">
+          {msg.thinking?.trim() && (
+            <div className="text-[11px] leading-[17px] text-text-secondary whitespace-pre-wrap">
+              {msg.thinking.trim()}
+            </div>
+          )}
+          {msg.trace && msg.trace.length > 0 && (
+            <ul className="flex flex-col gap-0.5">
+              {msg.trace.map((s, i) => (
+                <li key={i} className="flex items-start gap-1.5 text-[11px] leading-[16px]">
+                  {s.ok ? (
+                    <Check size={12} className="text-accent-green mt-[2px] shrink-0" />
+                  ) : (
+                    <X size={12} className="text-accent-red-text mt-[2px] shrink-0" />
+                  )}
+                  <span className="text-text-secondary">
+                    {s.text}
+                    {s.detail && <span className="text-text-muted"> — {s.detail}</span>}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </div>
+  );
 };
 
 export const ChatPanel = ({
@@ -541,6 +627,8 @@ export const ChatPanel = ({
 
     abortRef.current = new AbortController();
     const signal = abortRef.current.signal;
+    // The streaming answer's placeholder message, while there is one.
+    let liveId: string | null = null;
 
     try {
       let messageToSend = displayText;
@@ -592,18 +680,61 @@ export const ChatPanel = ({
         return;
       }
 
-      // ── Main AI call (reactive: one question, one answer) ────────────────
+      // ── Main AI call (reactive: one question, one answer), streamed ───────
+      // A live message shows the thinking and then the answer as they arrive;
+      // the `done` event's response replaces it with the server's final word.
       const context = getSheetContext();
-      const response = await api.post(
-        '/api/ai/chat',
-        {
-          session_id: sessionIdRef.current,
-          sheet_id: sheetId,
-          message: messageToSend,
-          context,
-        },
-        { signal }
+      liveId = crypto.randomUUID();
+      const startedAt = Date.now();
+      setMessages((prev) => [...prev, {
+        id: liveId!, role: 'assistant', content: '', live: true, status: 'Thinking…', trace: [],
+      }]);
+      const patch = (fn: (m: ChatMsg) => ChatMsg) =>
+        setMessages((prev) => prev.map((m) => (m.id === liveId ? fn(m) : m)));
+
+      let final: any = null;
+      let failure: string | null = null;
+      await streamChat(
+        { session_id: sessionIdRef.current, sheet_id: sheetId, message: messageToSend, context },
+        signal,
+        (ev) => {
+          switch (ev.type) {
+            case 'status':
+              patch((m) => ({ ...m, status: ev.text }));
+              break;
+            case 'thinking':
+              patch((m) => ({
+                ...m,
+                thinking: (m.thinking || '') + (ev.new_part && m.thinking ? '\n\n' : '') + ev.text,
+              }));
+              break;
+            case 'text':
+              patch((m) => ({
+                ...m,
+                content: m.content + ev.text,
+                thoughtMs: m.thoughtMs ?? Date.now() - startedAt,
+              }));
+              break;
+            case 'reset':
+              patch((m) => ({ ...m, content: '' }));
+              break;
+            case 'step':
+              patch((m) => ({
+                ...m,
+                trace: [...(m.trace || []), { text: ev.text, detail: ev.detail, ok: ev.ok }],
+              }));
+              break;
+            case 'done':
+              final = ev.response;
+              break;
+            case 'error':
+              failure = ev.detail || `error ${ev.status}`;
+              break;
+          }
+        }
       );
+      if (failure || !final) throw new Error(failure || 'The answer stopped before it finished.');
+      const response = { data: final };
 
       const {
         message_id,
@@ -677,10 +808,17 @@ export const ChatPanel = ({
       if (data_changed) onDataChanged?.();
       if (format_rules) onFormatRules?.(format_rules);
 
-      setMessages((prev) => [...prev, {
+      const finishedLiveId = liveId;
+      liveId = null;
+      setMessages((prev) => prev.map((m) => (m.id !== finishedLiveId ? m : {
         id: message_id || crypto.randomUUID(),
         role: 'assistant',
+        // The server's final text, not the streamed copy: it is the one that
+        // went through validation (e.g. a phantom "Done:" line removed).
         content: explanation || 'Done.',
+        thinking: m.thinking,
+        trace: m.trace,
+        thoughtMs: m.thoughtMs ?? Date.now() - startedAt,
         plan: Array.isArray(plan) && plan.length > 0 ? plan : undefined,
         chips: chips.length > 0 ? chips : undefined,
         sql: Array.isArray(executed_sql) && executed_sql.length > 0 ? executed_sql : undefined,
@@ -688,8 +826,13 @@ export const ChatPanel = ({
         dataChanged: !!data_changed,
         writeSummary: write_summary ?? null,
         saveWarning,
-      }]);
+      })));
     } catch (err: any) {
+      // A half-streamed answer must not stay on screen as if it were one.
+      if (liveId) {
+        const dead = liveId;
+        setMessages((prev) => prev.filter((m) => m.id !== dead));
+      }
       if (err.name === 'AbortError' || err.name === 'CanceledError') return;
       setIsExtracting(false);
       const errorText = err.response?.data?.detail || err.message || 'Failed to get AI response';
@@ -953,6 +1096,7 @@ export const ChatPanel = ({
               ) : (
                 <div key={msg.id} className={`flex flex-col gap-1 max-w-[96%] ${msg.restored ? 'opacity-75' : ''}`}>
                   <span className="text-[10px] font-medium text-text-muted">SheetAI</span>
+                  <ThinkingBlock msg={msg} />
                   {/* Model's checklist — visible plan before the answer */}
                   {msg.plan && msg.plan.length > 0 && (
                     <div className="bg-[#F7F5F0] border border-border rounded-md px-2 py-1.5 mb-0.5">
@@ -965,9 +1109,12 @@ export const ChatPanel = ({
                   )}
                   {msg.isError ? (
                     <div className="text-[12px] leading-[18px] text-red-600">{msg.content}</div>
-                  ) : (
+                  ) : msg.live && !msg.content ? null : (
                     <div className="text-[12px] leading-[18px]">
                       <MarkdownMessage content={msg.content} />
+                      {msg.live && (
+                        <span className="inline-block w-[6px] h-[13px] bg-brand/70 align-[-2px] ml-0.5 animate-pulse" />
+                      )}
                     </div>
                   )}
 
@@ -1145,7 +1292,7 @@ export const ChatPanel = ({
                 Extracting document… this may take 15–30 seconds
               </div>
             )}
-            {isRunning && !isExtracting && (
+            {isRunning && !isExtracting && !messages.some((m) => m.live) && (
               <div className="px-1">
                 <div className="flex items-center gap-1.5 text-[11px] italic text-text-muted">
                   <span className="animate-pulse">●</span>
