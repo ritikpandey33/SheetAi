@@ -294,6 +294,39 @@ export class WindowedSheetController {
       this.sheet()?.getRange(0, 0, 1, width)?.setValues([rowVals] as any)
     );
     this.columns = [...cols];
+    this.applyHeaderFormats(rowVals, width);
+  }
+
+  /**
+   * `format_cells` rules that cover row 1 (the header). The header is not
+   * part of any painted band — bands start at row 2 — so applyFormats never
+   * reaches it, and "make the header blue" was stored, reported as applied,
+   * and never shown (2026-10-03). Highlight rules are deliberately NOT applied
+   * here: they test data values, and a header like "Region" is not one.
+   */
+  private applyHeaderFormats(rowVals: any[], width: number) {
+    const sheet = this.sheet();
+    if (!sheet) return;
+    const rules = this.formatRules.filter(
+      (r) => r.action === 'format_cells' && parseRange(String(r.params?.range ?? '')).startRow === 0
+    );
+    if (!rules.length) return;
+    this.mute(() => {
+      for (const rule of rules) {
+        try {
+          const r = parseRange(String(rule.params?.range ?? ''));
+          const rng: any = sheet.getRange(0, r.startCol, 1, r.endCol - r.startCol + 1);
+          const p = rule.params ?? {};
+          if (p.bold !== undefined) rng?.setFontWeight?.(p.bold ? 'bold' : 'normal');
+          if (p.italic !== undefined) rng?.setFontStyle?.(p.italic ? 'italic' : 'normal');
+          if (p.background_color) rng?.setBackgroundColor?.(p.background_color);
+          if (p.font_color) rng?.setFontColor?.(p.font_color);
+          if (p.font_size) rng?.setFontSize?.(Number(p.font_size));
+        } catch { /* one bad rule must not stop the rest */ }
+      }
+      // Styling drops the cell's `t` tag (see retag); headers must stay text.
+      sheet.getRange(0, 0, 1, width)?.setValues([rowVals] as any);
+    });
   }
 
   /**

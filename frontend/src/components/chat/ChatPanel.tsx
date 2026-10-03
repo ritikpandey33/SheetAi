@@ -953,7 +953,7 @@ export const ChatPanel = ({
         <span className="flex-1 min-w-0 leading-tight ml-1">
           <span className="block text-[13px] font-semibold text-text-primary truncate">SheetAI Assistant</span>
           <span className="block text-[11px] text-text-muted truncate">
-            Reads this sheet · every change can be undone
+            Reads this sheet · data changes can be undone
           </span>
         </span>
         <button
@@ -1476,10 +1476,11 @@ export const ChatPanel = ({
                   </button>
                 </div>
               </div>
-              {/* True of every reply: answers are read from the sheet, and a
-                  change lands with an Undo on the message that made it. */}
+              {/* Answers are read from the sheet, and a DATA change lands with an
+                  Undo on the message that made it. Formatting has no undo yet,
+                  so this must not say "every change". */}
               <div className="text-[10.5px] text-text-muted text-center mt-1.5">
-                Answers come from your sheet · every change can be undone
+                Answers come from your sheet · data changes can be undone
               </div>
             </div>
           </div>

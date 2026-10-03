@@ -85,11 +85,23 @@ DATE_FORMATS = [
     ("%d.%m.%Y", "DD.MM.YYYY"),
 ]
 
+# The rough shape of every format above, checked before any strptime. It only
+# ever rejects text none of them could accept, so it changes no result — but a
+# failed strptime raises, and an ID or money column has ~100k distinct values
+# times six formats. Without it the scan took 19-25 s on a 100k-row sales
+# sheet, nearly all of it here (measured 2026-10-03). Keep it a SUPERSET of the
+# formats: a value it wrongly rejects is a date the scan silently stops seeing.
+_DATE_SHAPE = re.compile(
+    r"^(?:\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}"     # 2024-01-31, 31/01/2024, 31.01.2024
+    r"|\d{1,2}-[A-Za-z]{3}-\d{1,4}"             # 31-Jan-2024
+    r"|[A-Za-z]{3} {1,2}\d{1,2}, *\d{1,4})$"     # Jan 31, 2024
+)
+
 
 def parse_date(text: str) -> tuple[Optional[_dt.date], Optional[str]]:
     """(date, format label). Both None when nothing matches."""
     t = str(text).strip()
-    if not t:
+    if not t or not _DATE_SHAPE.match(t):
         return None, None
     for fmt, label in DATE_FORMATS:
         try:

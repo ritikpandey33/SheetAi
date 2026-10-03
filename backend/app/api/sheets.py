@@ -1,4 +1,5 @@
 import asyncio
+import time
 import json
 import logging
 import os
@@ -572,10 +573,17 @@ async def scan_sheet_endpoint(
     attachments = await get_sheet_attachments(db, sheet.id)
 
     def run():
+        t0 = time.perf_counter()
         con, columns, meta = get_base_projection(
             sheet.base_file_url, headers, sheet.name, deltas, attachments
         )
-        return scan_sheet(con, columns, meta)
+        t1 = time.perf_counter()
+        out = scan_sheet(con, columns, meta)
+        # Logged every time: a scan that took minutes in the browser could not
+        # be explained afterwards because nothing recorded how long it took.
+        print(f"[scan] {sheet.name!r}: projection {t1 - t0:.2f}s, "
+              f"scan {time.perf_counter() - t1:.2f}s, {len(out['findings'])} finding(s)")
+        return out
 
     try:
         # Scans a column at a time over the whole sheet; measured at 0.2-0.7s

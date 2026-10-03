@@ -328,3 +328,20 @@ def test_a_narrow_sheet_is_never_called_near_empty(scan):
     headers = ["Vendor", "Note"]
     rows = [["Acme", ""] for _ in range(30)]
     assert "near_empty_rows" not in kinds(scan(headers, rows))
+
+
+# The shape pre-check in parse_date is a speed shortcut: it must reject only
+# what no format could parse. A date it wrongly rejects silently disappears
+# from every date finding.
+@pytest.mark.parametrize("text", [
+    "2024-01-31", "2024-1-5", "31/01/2024", "1/2/2024", "10/8/2014",
+    "31.01.2024", "1.2.2024", "31-Jan-2024", "5-jan-2024",
+    "Jan 31, 2024", "Jan 5, 2024", "  2024-01-31  ",
+])
+def test_every_supported_date_shape_still_parses(text):
+    assert parse_date(text)[0] is not None
+
+
+@pytest.mark.parametrize("text", ["535113847", "142509.72", "Europe", "1.5", "2024", "A-12-B"])
+def test_non_dates_are_rejected(text):
+    assert parse_date(text) == (None, None)
