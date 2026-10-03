@@ -24,7 +24,7 @@ import os
 import re
 import tempfile
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 from fastapi import HTTPException
@@ -77,6 +77,31 @@ async def workflow_for_tag(db: AsyncSession, tag: Optional[str]) -> Optional[Wor
             )
         )
     ).scalars().first()
+
+
+async def workflows_for_sender(
+    db: AsyncSession, sender: str, received_at: datetime
+) -> list[Workflow]:
+    """Email-enabled workflows whose sender list includes `sender`, and which
+    were switched on before this message arrived. Oldest first, so the order
+    a sender's mail is offered to them in is stable."""
+    flows = (
+        await db.execute(
+            select(Workflow).where(Workflow.kind == "pipeline").order_by(Workflow.created_at)
+        )
+    ).scalars().all()
+    out = []
+    for w in flows:
+        src = w.source or {}
+        if not src.get("email_enabled"):
+            continue
+        since = src.get("email_enabled_at")
+        # A few minutes of slack: the Date header is the sender's clock.
+        if since and received_at < datetime.fromisoformat(since) - timedelta(minutes=5):
+            continue
+        if sender_allowed(sender, list(src.get("allowed_senders") or []), []):
+            out.append(w)
+    return out
 
 
 async def _already_run(db: AsyncSession, workflow_id, sha256: str, exclude) -> bool:
@@ -157,12 +182,18 @@ async def process_attachments(
     *,
     only: Optional[int] = None,
     check_relevance: bool = True,
+    alternatives: Optional[list[Workflow]] = None,
 ) -> None:
     """Decide and run each pending attachment. Commits as it goes, so a crash
     halfway leaves the finished attachments recorded.
 
     `only` processes one attachment (the user pressed "process anyway"), with
     the relevance check skipped — the user has already decided.
+
+    `alternatives`: other workflows the same sender feeds. Each attachment is
+    offered to `workflow` first and then to them, and runs in the first one
+    whose relevance check says yes — one supplier sending both invoices and
+    delivery notes, to two workflows, from one address.
     """
     from app.api.workflow_runs import accepts, run_file
     from app.ai.llm_json import call_json
@@ -172,7 +203,7 @@ async def process_attachments(
         to_addrs=[], subject=record.subject or "", body_text=record.body_text or "",
         received_at=record.received_at or datetime.utcnow(),
     ))
-    columns: Optional[list[str]] = None
+    columns_by: dict = {}
 
     for entry in list(record.attachments or []):
         i = entry["index"]
@@ -207,25 +238,36 @@ async def process_attachments(
         try:
             data = await asyncio.to_thread(_read_attachment, entry["url"])
             preview, text = await _preview(entry["filename"], data)
+            chosen = workflow
             if check_relevance and only is None:
-                if columns is None:
-                    columns = await _target_columns(db, user, workflow)
-                decision, reason = await triage.decide(
-                    call_json,
-                    workflow_name=workflow.name, columns=columns,
-                    instructions=(workflow.source or {}).get("instructions") or "",
-                    email_note=note, filename=entry["filename"], preview=preview,
-                )
+                decision, reason = "no", ""
+                for candidate in [workflow, *(alternatives or [])]:
+                    if candidate.id not in columns_by:
+                        columns_by[candidate.id] = await _target_columns(db, user, candidate)
+                    d, r = await triage.decide(
+                        call_json,
+                        workflow_name=candidate.name, columns=columns_by[candidate.id],
+                        instructions=(candidate.source or {}).get("instructions") or "",
+                        email_note=note, filename=entry["filename"], preview=preview,
+                    )
+                    if d == "yes":
+                        decision, reason, chosen = d, r, candidate
+                        break
+                    if d == "unsure" and decision == "no":
+                        decision, reason = d, r
+                    elif decision == "no" and not reason:
+                        reason = r
                 if decision != "yes":
                     save(outcome="skipped" if decision == "no" else "unsure", reason=reason)
                     await db.commit()
                     continue
             run = await run_file(
-                db, user, workflow, data, entry["filename"],
+                db, user, chosen, data, entry["filename"],
                 text=text, email_note=note, inbound_message_id=record.id,
             )
             save(outcome="run", run_id=str(run.id), run_status=run.status,
-                 reason=run.error or "")
+                 reason=run.error or "", workflow_id=str(chosen.id),
+                 workflow_name=chosen.name)
         except HTTPException as e:
             save(outcome="failed", reason=str(e.detail))
         except Exception as e:                            # noqa: BLE001
@@ -236,8 +278,14 @@ async def process_attachments(
 
 # ── One message ──────────────────────────────────────────────────────────────
 
-async def handle_message(db: AsyncSession, raw: bytes, mailbox: str) -> InboundMessage:
-    """Record an email and act on it. Idempotent on Message-ID."""
+async def handle_message(
+    db: AsyncSession, raw: bytes, mailbox: str
+) -> Optional[InboundMessage]:
+    """Record an email and act on it. Idempotent on Message-ID.
+
+    Returns None for mail that is not for any workflow — the user's own
+    everyday mail — which is not recorded at all.
+    """
     mail = parse_message(raw)
     existing = (
         await db.execute(
@@ -248,7 +296,18 @@ async def handle_message(db: AsyncSession, raw: bytes, mailbox: str) -> InboundM
         return existing
 
     tag = tag_for(mailbox, mail.to_addrs)
-    workflow = await workflow_for_tag(db, tag)
+    alternatives: list[Workflow] = []
+    if tag:
+        workflow = await workflow_for_tag(db, tag)
+        by_sender = False
+    else:
+        # The ordinary case: a supplier wrote to the address they already know.
+        # Which workflow is decided by who they are.
+        matches = await workflows_for_sender(db, mail.from_addr, mail.received_at)
+        if not matches:
+            return None
+        workflow, alternatives = matches[0], matches[1:]
+        by_sender = True
     enabled = workflow is not None and bool((workflow.source or {}).get("email_enabled"))
 
     record = InboundMessage(
@@ -286,7 +345,9 @@ async def handle_message(db: AsyncSession, raw: bytes, mailbox: str) -> InboundM
 
     user = (await db.execute(select(User).where(User.id == workflow.user_id))).scalars().first()
     allowed = list((workflow.source or {}).get("allowed_senders") or [])
-    if not sender_allowed(mail.from_addr, allowed, _always_allowed(user, mailbox)):
+    if not by_sender and not sender_allowed(
+        mail.from_addr, allowed, _always_allowed(user, mailbox)
+    ):
         record.status = "unknown_sender"
         record.error = f"{mail.from_addr} is not on this workflow's list of senders."
         await db.commit()
@@ -300,5 +361,5 @@ async def handle_message(db: AsyncSession, raw: bytes, mailbox: str) -> InboundM
 
     record.status = "processed"
     await db.commit()
-    await process_attachments(db, record, workflow, user)
+    await process_attachments(db, record, workflow, user, alternatives=alternatives)
     return record

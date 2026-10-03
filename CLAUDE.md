@@ -22,8 +22,8 @@ file, talk to it in plain English, get clean, queryable data back at any scale. 
 > Built (branch `workflows-pipeline`): the run engine, the Workflows page at `/workflows`,
 > PDF/image sources, plain-English rules, email intake; start from
 > [`docs/work_progress/2026-10-02-email-intake.md`](docs/work_progress/2026-10-02-email-intake.md).
-> Email needs `INBOX_IMAP_USER` / `INBOX_IMAP_PASSWORD` in `backend/.env` and has not yet read
-> a real inbox.
+> Email reads `INBOX_IMAP_USER` / `INBOX_IMAP_PASSWORD` from `backend/.env` (a throwaway Gmail)
+> and routes mail by SENDER, not by a `+tag`; verified against the real inbox 2026-10-03.
 > **State of the code:** every sheet is a Parquet base file + delta log; the AI reads and writes
 > through `run_sql` (D22); the agentic layer is built on **pydantic-ai** (`app/ai/agent.py`),
 > not LangChain; formatting is stored as rules. The DB is at migration `d9a2c4e6b175`.

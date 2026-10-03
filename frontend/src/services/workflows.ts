@@ -47,8 +47,11 @@ export interface Workflow {
   instructions: string;
   email_enabled: boolean;
   allowed_senders: string[];
-  /** The workflow's own address; null when no mailbox is configured. */
+  /** Optional extra address for this workflow (`mailbox+tag@`); null when no
+   *  mailbox is configured. */
   email_address: string | null;
+  /** The ordinary address suppliers write to. */
+  mailbox: string | null;
 }
 
 export interface PreflightStep {

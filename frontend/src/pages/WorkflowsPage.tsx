@@ -530,9 +530,7 @@ const SetupForm = ({
             <span className="block text-[11px] text-text-muted">
               {!mailboxConfigured
                 ? 'No mailbox is set up on the server yet (INBOX_IMAP_USER / INBOX_IMAP_PASSWORD in backend/.env), so no mail will arrive.'
-                : emailAddress
-                  ? `Attachments sent to ${emailAddress} come here.`
-                  : 'The workflow gets its own address when you save.'}
+                : 'Senders keep writing to your normal address. Attachments from the senders listed below, received from now on, are read here. Other mail is never touched.'}
             </span>
           </span>
         </label>
@@ -546,8 +544,14 @@ const SetupForm = ({
               placeholder={'orders@supplier.com\n@another-supplier.com'}
             />
             <span className="text-[11px] text-text-muted">
-              One per line. <code>@company.com</code> allows anyone there. Your own address is
-              always allowed, so forwarding works. Mail from anyone else is held, not lost.
+              One per line, the exact address they send from. <code>@company.com</code> allows
+              anyone there. Only emails with attachments are looked at.
+              {emailAddress && (
+                <>
+                  {' '}To forward something yourself, send it to{' '}
+                  <span className="font-mono select-all">{emailAddress}</span>.
+                </>
+              )}
             </span>
           </label>
         )}
@@ -631,12 +635,13 @@ const InboxPanel = ({
       <div className="flex items-center gap-2 mb-2">
         <h3 className="text-[12px] text-text-secondary flex-1">
           Email{' '}
-          {workflow.email_address && (
-            <span className="text-text-muted">
-              · send to{' '}
-              <span className="font-mono text-text-primary select-all">{workflow.email_address}</span>
-            </span>
-          )}
+          <span className="text-text-muted">
+            {workflow.allowed_senders.length
+              ? `· attachments that ${workflow.allowed_senders.join(', ')} send to ${
+                  workflow.mailbox ?? 'your inbox'
+                }`
+              : '· no senders listed yet, so nothing is read. Add them in Edit setup.'}
+          </span>
         </h3>
         {configured && (
           <button className={btn} disabled={busy !== null} onClick={checkNow}>

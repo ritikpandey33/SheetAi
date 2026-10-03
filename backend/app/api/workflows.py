@@ -52,7 +52,15 @@ def _view(w: Workflow) -> dict:
         "email_enabled": bool((w.source or {}).get("email_enabled")),
         "allowed_senders": (w.source or {}).get("allowed_senders") or [],
         "email_address": _email_address(w),
+        "mailbox": _mailbox(),
     }
+
+
+def _mailbox() -> str | None:
+    from app.inbox.imap import config_from_env
+
+    cfg = config_from_env()
+    return cfg.mailbox if cfg else None
 
 
 def _email_address(w: Workflow) -> str | None:
@@ -263,6 +271,11 @@ async def _apply_pipeline_body(
         w.source = {**(w.source or {}), "allowed_senders": cleaned}
     if body.email_enabled is not None:
         src = dict(w.source or {})
+        if body.email_enabled and not src.get("email_enabled"):
+            # Mail is read from this moment on, never from before: switching a
+            # workflow on must not sweep up a supplier's old emails.
+            from datetime import datetime
+            src["email_enabled_at"] = datetime.utcnow().isoformat()
         src["email_enabled"] = body.email_enabled
         if body.email_enabled and not src.get("email_tag"):
             # Short, unguessable enough to keep strangers from stumbling on it,

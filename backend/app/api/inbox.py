@@ -56,8 +56,8 @@ async def poll_once() -> dict:
     if cfg is None:
         return {"configured": False, "fetched": 0}
     async with _poll_lock:
-        addresses = await _workflow_addresses(cfg.mailbox)
-        messages = await asyncio.to_thread(imap.fetch_workflow_mail, cfg, addresses)
+        watches = await watch_list(cfg.mailbox)
+        messages = await asyncio.to_thread(imap.fetch_workflow_mail, cfg, watches)
         done = []
         for uid, raw in messages:
             try:
@@ -65,26 +65,45 @@ async def poll_once() -> dict:
                     await handle_message(db, raw, cfg.mailbox)
                 done.append(uid)
             except Exception:                             # noqa: BLE001
-                # Left unread, so the next poll tries it again.
+                # Left unlabelled, so the next poll tries it again.
                 logger.exception("inbox: could not handle message uid=%s", uid)
-        await asyncio.to_thread(imap.mark_seen, cfg, done)
-        return {"configured": True, "watching": len(addresses),
+        await asyncio.to_thread(imap.mark_processed, cfg, done)
+        return {"configured": True, "watching": len(watches),
                 "fetched": len(messages), "handled": len(done)}
 
 
-async def _workflow_addresses(mailbox: str) -> list[str]:
-    """The address of every workflow with email turned on."""
+async def watch_list(mailbox: str) -> list[imap.Watch]:
+    """What to look for: each email-enabled workflow's senders, from the moment
+    email was switched on, plus its optional `+tag` address."""
+    from datetime import datetime
+
     from app.inbox.mail import workflow_address
 
+    watches: list[imap.Watch] = []
     async with AsyncSessionLocal() as db:
-        rows = (
-            await db.execute(select(Workflow.source).where(Workflow.kind == "pipeline"))
+        flows = (
+            await db.execute(select(Workflow).where(Workflow.kind == "pipeline"))
         ).scalars().all()
-    return [
-        workflow_address(mailbox, s["email_tag"])
-        for s in rows
-        if (s or {}).get("email_enabled") and (s or {}).get("email_tag")
-    ]
+        changed = False
+        for w in flows:
+            src = dict(w.source or {})
+            if not src.get("email_enabled"):
+                continue
+            if not src.get("email_enabled_at"):
+                # Turned on before the switch time was recorded. Its last edit
+                # is the best available "since"; recorded so it stops moving.
+                src["email_enabled_at"] = (w.updated_at or datetime.utcnow()).isoformat()
+                w.source = src
+                changed = True
+            since = datetime.fromisoformat(src["email_enabled_at"])
+            for sender in src.get("allowed_senders") or []:
+                watches.append(imap.Watch("sender", sender, since))
+            if src.get("email_tag"):
+                watches.append(imap.Watch(
+                    "tag", workflow_address(mailbox, src["email_tag"]), since))
+        if changed:
+            await db.commit()
+    return watches
 
 
 async def poll_forever() -> None:

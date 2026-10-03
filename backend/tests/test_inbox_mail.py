@@ -122,3 +122,25 @@ def test_an_unclear_relevance_answer_is_held_not_acted_on():
               filename="f.pdf", preview="x")
     assert asyncio.run(decide(garbage, **kw))[0] == "unsure"
     assert asyncio.run(decide(boom, **kw))[0] == "unsure"
+
+
+# ── What the poller asks Gmail for ───────────────────────────────────────────
+
+from datetime import datetime  # noqa: E402
+
+from app.inbox.imap import LABEL, Watch, gmail_query  # noqa: E402
+
+
+def test_a_sender_watch_finds_only_their_mail_with_attachments_since_switch_on():
+    q = gmail_query(Watch("sender", "orders@supplier.com", datetime(2026, 10, 3, 7, 8, 58)))
+    assert q == f"from:orders@supplier.com has:attachment after:1791011338 -label:{LABEL}"
+
+
+def test_a_domain_watch_searches_the_domain():
+    assert gmail_query(Watch("sender", "@supplier.com")).startswith("from:supplier.com ")
+
+
+def test_processed_mail_is_excluded_by_label_not_by_being_read():
+    """The user should still see a supplier's email as new in Gmail."""
+    q = gmail_query(Watch("tag", "me+wf-1@gmail.com"))
+    assert f"-label:{LABEL}" in q and "is:unread" not in q

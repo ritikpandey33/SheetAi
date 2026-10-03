@@ -3,19 +3,33 @@ Pulling workflow mail out of one IMAP mailbox.
 
 Blocking (imaplib); callers run it in a thread.
 
-The mailbox is the user's own. This module must not disturb any mail that is
-not addressed to a workflow: it searches for each workflow's exact address,
-fetches only those messages (without marking them read), and marks them read
-only after they have been recorded — so a crash in between means the message
-is fetched again, where the unique Message-ID makes the second pass a no-op.
+WHAT IS FETCHED
+---------------
+The mailbox is the user's real, everyday inbox — suppliers write to the
+address they already know. So mail is found by WHO SENT IT: for each workflow,
+messages with attachments from the senders on its list, received after email
+was switched on for it. A workflow's `+tag` address is also searched, as an
+optional extra for senders the user forwards from.
+
+Nothing else in the inbox is read, and nothing is marked read. A processed
+message gets the Gmail label `SheetAI` instead, and every search excludes that
+label — so the user still sees the supplier's email as new, and the app never
+processes it twice. (On a non-Gmail server, where labels do not exist, it falls
+back to marking processed mail as read.)
+
+A message is labelled only after it has been recorded, so a crash in between
+means it is fetched again, where the unique Message-ID makes the second pass a
+no-op.
 """
 from __future__ import annotations
 
 import imaplib
 import os
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Optional
 
+LABEL = "SheetAI"
 
 
 @dataclass
@@ -27,6 +41,19 @@ class ImapConfig:
     @property
     def mailbox(self) -> str:
         return self.user
+
+
+@dataclass
+class Watch:
+    """One thing to look for.
+
+    kind "sender": attachments from `value` (an address, or "@domain.com").
+    kind "tag":    anything sent to the workflow's `+tag` address `value`.
+    `since`: only mail received after this moment (UTC).
+    """
+    kind: str
+    value: str
+    since: Optional[datetime] = None
 
 
 def config_from_env() -> Optional[ImapConfig]:
@@ -49,42 +76,59 @@ def _connect(cfg: ImapConfig) -> imaplib.IMAP4_SSL:
     return con
 
 
-def _search(con: imaplib.IMAP4_SSL, address: str) -> list[bytes]:
-    """UIDs of unread mail sent to one workflow address, found BY THE SERVER.
+def _is_gmail(con: imaplib.IMAP4_SSL) -> bool:
+    return "X-GM-EXT-1" in (con.capabilities or ())
 
-    A real mailbox can hold thousands of unread messages (the first one tried
-    had 12,232). Reading their headers one by one to find ours took minutes
-    per poll, so the server is asked directly: Gmail's own search where it is
-    available (it matches the exact plus address in To and Delivered-To),
-    plain IMAP `TO` elsewhere.
-    """
-    if "X-GM-EXT-1" in (con.capabilities or ()):
-        query = f'{{to:{address} deliveredto:{address}}} is:unread'
-        typ, data = con.uid("SEARCH", "X-GM-RAW", f'"{query}"')
+
+def gmail_query(w: Watch) -> str:
+    """Gmail search syntax for one watch. `after:` takes a Unix timestamp,
+    which is exact to the second — a date would also match the hours before
+    email was switched on."""
+    parts = []
+    if w.kind == "tag":
+        parts.append(f"{{to:{w.value} deliveredto:{w.value}}}")
     else:
-        typ, data = con.uid("SEARCH", None, "UNSEEN", "TO", f'"{address}"')
+        sender = w.value.lstrip("@") if w.value.startswith("@") else w.value
+        parts.append(f"from:{sender} has:attachment")
+    if w.since is not None:
+        since = w.since.replace(tzinfo=timezone.utc) if w.since.tzinfo is None else w.since
+        parts.append(f"after:{int(since.timestamp())}")
+    parts.append(f"-label:{LABEL}")
+    return " ".join(parts)
+
+
+def _search(con: imaplib.IMAP4_SSL, w: Watch) -> list[bytes]:
+    """UIDs matching one watch, found BY THE SERVER. A real inbox can hold
+    thousands of unread messages; reading headers one by one to find ours took
+    minutes per poll on the first mailbox tried."""
+    if _is_gmail(con):
+        typ, data = con.uid("SEARCH", "X-GM-RAW", f'"{gmail_query(w)}"')
+    else:
+        crit = ["UNSEEN", "TO" if w.kind == "tag" else "FROM", f'"{w.value.lstrip("@")}"']
+        if w.since is not None:
+            crit += ["SINCE", w.since.strftime("%d-%b-%Y")]
+        typ, data = con.uid("SEARCH", None, *crit)
     if typ != "OK" or not data or not data[0]:
         return []
     return data[0].split()
 
 
 def fetch_workflow_mail(
-    cfg: ImapConfig, addresses: list[str], limit: int = 50
+    cfg: ImapConfig, watches: list[Watch], limit: int = 50
 ) -> list[tuple[bytes, bytes]]:
-    """Unread messages sent to any of these workflow addresses: [(uid, raw)]."""
-    if not addresses:
+    """Messages matching any watch: [(uid, raw)]. Fetched with PEEK, so
+    reading them does not mark them read."""
+    if not watches:
         return []
     con = _connect(cfg)
     try:
         uids: list[bytes] = []
-        for address in addresses:
-            for uid in _search(con, address):
+        for w in watches:
+            for uid in _search(con, w):
                 if uid not in uids:
                     uids.append(uid)
         out: list[tuple[bytes, bytes]] = []
         for uid in sorted(uids, key=int)[-limit:]:
-            # PEEK: reading must not mark it read. Only a message that was
-            # recorded is marked, by mark_seen, afterwards.
             typ, parts = con.uid("FETCH", uid, "(BODY.PEEK[])")
             if typ == "OK" and parts and isinstance(parts[0], tuple):
                 out.append((uid, parts[0][1]))
@@ -96,13 +140,19 @@ def fetch_workflow_mail(
             pass
 
 
-def mark_seen(cfg: ImapConfig, uids: list[bytes]) -> None:
+def mark_processed(cfg: ImapConfig, uids: list[bytes]) -> None:
+    """Label processed mail (Gmail), or mark it read where labels do not exist."""
     if not uids:
         return
     con = _connect(cfg)
     try:
+        gmail = _is_gmail(con)
         for uid in uids:
-            con.uid("STORE", uid, "+FLAGS", "(\\Seen)")
+            if gmail:
+                # Gmail creates the label the first time it is used.
+                con.uid("STORE", uid, "+X-GM-LABELS", f"({LABEL})")
+            else:
+                con.uid("STORE", uid, "+FLAGS", "(\\Seen)")
     finally:
         try:
             con.logout()
