@@ -110,7 +110,8 @@ async def get_sheet_rows(
         # DuckDB read is blocking; keep it off the event loop. read_window
         # applies deltas and returns the CURRENT total_rows.
         window = await asyncio.to_thread(
-            read_window, sheet.base_file_url, deltas, start, count
+            read_window, sheet.base_file_url, deltas, start, count,
+            await get_sheet_attachments(db, sheet.id),
         )
     except FileNotFoundError:
         raise HTTPException(status_code=410, detail="Base file is no longer available")
@@ -358,7 +359,8 @@ async def sheet_export(
         # Building the file is CPU-bound and multi-second on a large sheet;
         # holding the event loop would stall every other request on this worker.
         path = await asyncio.to_thread(
-            export_sheet, sheet.base_file_url, deltas, format
+            export_sheet, sheet.base_file_url, deltas, format,
+            attachments=await get_sheet_attachments(db, sheet.id),
         )
     except ExportError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -530,6 +532,16 @@ async def delete_attachment(
     ).scalars().first()
     if not row:
         raise HTTPException(status_code=404, detail="Attachment not found")
+
+    from app.files.attachments import deltas_reading_table
+    users = deltas_reading_table(await get_deltas(db, sheet.id), row.table_name)
+    if users:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{users} change(s) on this sheet used {row.original_filename}, and "
+                   "the sheet needs it to rebuild them. Undo those changes before "
+                   "removing it.",
+        )
 
     url = row.base_file_url
     await db.delete(row)

@@ -40,6 +40,7 @@ from app.db.cleanup import purge_sheets, release_base_file
 from app.db.delta_log import append_deltas, get_deltas, last_batch, revert_last_batch
 from app.db.models import Sheet, User, Workflow, WorkflowRun
 from app.db.session import get_db
+from app.files.attachments import get_sheet_attachments
 from app.files.base_store import get_base_file_store
 from app.files.export import FORMATS, ExportError, export_sheet, safe_filename
 from app.files.base_sheet import base_from_rows
@@ -173,8 +174,10 @@ async def _stage_upload(
     return staging
 
 
-def _current_columns(base_url: str, deltas: list[dict]) -> list[str]:
-    con = pl.open_staging_connection(base_url, deltas)
+def _current_columns(
+    base_url: str, deltas: list[dict], attachments: list[dict] | None = None
+) -> list[str]:
+    con = pl.open_staging_connection(base_url, deltas, attachments)
     try:
         return pl.table_columns(con, "base_raw")
     finally:
@@ -199,7 +202,8 @@ async def _stage_document(
             detail="This workflow's target sheet no longer exists. Pick a target first.",
         )
     columns = await asyncio.to_thread(
-        _current_columns, first.base_file_url, await get_deltas(db, first.id)
+        _current_columns, first.base_file_url, await get_deltas(db, first.id),
+        await get_sheet_attachments(db, first.id),
     )
 
     from app.ai.llm_json import LLMError, call_json
@@ -266,9 +270,12 @@ def _measure(
     staging_url: str, staging_deltas: list[dict],
     target_url: str, target_deltas: list[dict],
     rules: list[dict], target: dict, *, fetch: bool,
+    target_attachments: list[dict] | None = None,
 ) -> dict:
     """Check the rules and plan one target. With `fetch`, also return the rows."""
-    con = pl.open_run_connection(staging_url, staging_deltas, target_url, target_deltas)
+    con = pl.open_run_connection(
+        staging_url, staging_deltas, target_url, target_deltas, target_attachments
+    )
     try:
         rows_in = int(con.execute("SELECT COUNT(*) FROM staging").fetchone()[0])
         rule_results = pl.check_rules(con, rules)
@@ -299,6 +306,7 @@ async def _plan_targets(
             _measure, staging.base_file_url, staging_deltas,
             sheet.base_file_url, await get_deltas(db, sheet.id),
             _run_rules(workflow, staging), target, fetch=fetch,
+            target_attachments=await get_sheet_attachments(db, sheet.id),
         )
         measured.append({"sheet": sheet, **result})
     if not measured:

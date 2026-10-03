@@ -167,8 +167,10 @@ async def _target_columns(db: AsyncSession, user: User, workflow: Workflow) -> l
     sheet = await _own_sheet(db, user, targets[0]["sheet_id"]) if targets else None
     if sheet is None or not sheet.base_file_url:
         return []
+    from app.files.attachments import get_sheet_attachments
     return await asyncio.to_thread(
-        _current_columns, sheet.base_file_url, await get_deltas(db, sheet.id)
+        _current_columns, sheet.base_file_url, await get_deltas(db, sheet.id),
+        await get_sheet_attachments(db, sheet.id),
     )
 
 

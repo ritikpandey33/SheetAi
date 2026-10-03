@@ -42,6 +42,7 @@ from app.ai.projection import (
     ROWID,
     UnsafeSQLError,
     _apply_deltas,
+    _attach_tables,
     _connect_rw,
     _lit,
     _lock_down,
@@ -70,6 +71,7 @@ def open_run_connection(
     staging_deltas: list[dict],
     target_url: str,
     target_deltas: list[dict],
+    target_attachments: Optional[list[dict]] = None,
 ) -> duckdb.DuckDBPyConnection:
     """`staging` and `base_raw` (the target) at their current state, locked down.
 
@@ -91,6 +93,7 @@ def open_run_connection(
             "CREATE TABLE base_raw AS SELECT * FROM read_parquet("
             f"{_lit(store.readable_path(target_url))})"
         )
+        _attach_tables(con, target_attachments or [])
         _apply_deltas(con, "base_raw", target_deltas or [])
 
         # Held rows accumulate here, one INSERT per blocking rule.
@@ -105,7 +108,8 @@ def open_run_connection(
 
 
 def open_staging_connection(
-    staging_url: str, staging_deltas: list[dict]
+    staging_url: str, staging_deltas: list[dict],
+    attachments: Optional[list[dict]] = None,
 ) -> duckdb.DuckDBPyConnection:
     """Just the staging sheet as `base_raw`, locked down, for replaying steps.
 
@@ -119,6 +123,7 @@ def open_staging_connection(
             "CREATE TABLE base_raw AS SELECT * FROM read_parquet("
             f"{_lit(get_base_file_store().readable_path(staging_url))})"
         )
+        _attach_tables(con, attachments or [])
         _apply_deltas(con, "base_raw", staging_deltas or [])
     except Exception:
         con.close()
@@ -226,10 +231,11 @@ def try_predicate(predicate: str, columns: list[str]) -> Optional[str]:
 
 
 def open_sample_connection(
-    base_url: str, deltas: list[dict], limit: int = 500
+    base_url: str, deltas: list[dict], limit: int = 500,
+    attachments: Optional[list[dict]] = None,
 ) -> duckdb.DuckDBPyConnection:
     """A sheet's first rows as `staging`, locked down, for trying a rule on."""
-    con = open_staging_connection(base_url, deltas)
+    con = open_staging_connection(base_url, deltas, attachments)
     con.execute(f"CREATE TEMP TABLE staging AS SELECT * FROM base_raw LIMIT {int(limit)}")
     return con
 

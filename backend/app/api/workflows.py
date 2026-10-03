@@ -353,9 +353,14 @@ async def rule_from_text(
                 Sheet.id == body.sample_sheet_id, Sheet.user_id == current_user.id))
         ).scalars().first()
     sample_deltas = await get_deltas(db, sample_sheet.id) if sample_sheet else []
+    sample_attachments = (
+        await get_sheet_attachments(db, sample_sheet.id) if sample_sheet else []
+    )
 
     def _samples():
-        con = pl.open_sample_connection(sample_sheet.base_file_url, sample_deltas)
+        con = pl.open_sample_connection(
+            sample_sheet.base_file_url, sample_deltas, attachments=sample_attachments
+        )
         try:
             return pl.sample_values(con)
         finally:
@@ -391,7 +396,10 @@ async def rule_from_text(
             checked = None
             if sample_sheet is not None and sample_sheet.base_file_url and shown:
                 def _check():
-                    con = pl.open_sample_connection(sample_sheet.base_file_url, sample_deltas)
+                    con = pl.open_sample_connection(
+                        sample_sheet.base_file_url, sample_deltas,
+                        attachments=sample_attachments,
+                    )
                     try:
                         return pl.count_failing(con, predicate)
                     finally:

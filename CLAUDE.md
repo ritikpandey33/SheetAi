@@ -14,9 +14,8 @@ file, talk to it in plain English, get clean, queryable data back at any scale. 
   dates rather than trusting the tail.
 - Doc map + how docs are organised: **`docs/README.md`**.
 
-> **🟡 Two open problem files (2026-10-01)** — list `docs/problems/` and read them:
-> `2026-10-01-02` is user-facing (a write that joins an attached table breaks the grid and
-> export), `2026-10-01-01` is a dead-code cleanup.
+> **🟢 No open problem files (2026-10-03).** The attachment-replay bug and the dead
+> `transforms.py` were both fixed; the lessons are in `docs/decisions.md`.
 > **Current work: pipeline workflows** — a file arrives, is cleaned and checked, and lands in a
 > target sheet in the target's format. Plan: `docs/plans/2026-10-01-workflows-pipeline.md`.
 > Built (branch `workflows-pipeline`): the run engine, the Workflows page at `/workflows`,

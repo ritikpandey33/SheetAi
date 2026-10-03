@@ -108,7 +108,8 @@ def test_a_gap_in_the_delta_list_rebuilds_rather_than_skipping(base):
     assert vendors(url, d1 + d3) == ["Initech"]
 
     # Now a genuinely unbridgeable list: cache at v3, request v5 with only seq 5.
-    base_reader._cache[url] = (base_reader._cache[url][0], 3)
+    con, _v, fingerprint = base_reader._cache[url]
+    base_reader._cache[url] = (con, 3, fingerprint)
     faked = [{"seq": 5, "op": "delete", "payload": {"rowids": [3]}}]
     # seq 5 alone cannot follow v3 — rebuild from base, applying only seq 5.
     assert vendors(url, faked) == ["Acme", "Globex", "Hooli"]

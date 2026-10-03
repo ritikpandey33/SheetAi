@@ -37,7 +37,6 @@ from app.ai.sheet_tools import (
     NUMERIC_RATIO,
     NUMERIC_STRIP,
 )
-from app.ai.transforms import update_sql
 from app.files.base_store import get_base_file_store
 
 logger = logging.getLogger(__name__)
@@ -552,14 +551,6 @@ def _apply_deltas(con: duckdb.DuckDBPyConnection, table: str, deltas: list[dict]
             stmt = p.get("sql")
             if stmt:
                 con.execute(validate_sql(stmt, allow_write=True))
-        elif op == "transform":
-            # Stores the OPERATION, not the result. A transform gives every row a
-            # different value, so recording 100k outputs in the payload would be
-            # absurd; recording `{column, fn, args}` is a few bytes and replays
-            # deterministically. Undo still just drops the batch.
-            col, fn = p.get("column"), p.get("fn")
-            if col and fn:
-                con.execute(update_sql(table, col, fn, p.get("args") or {}))
 
 
 def _stale_profile_headers(pending: list[dict]) -> Optional[set[str]]:
@@ -590,11 +581,10 @@ def _stale_profile_headers(pending: list[dict]) -> Optional[set[str]]:
         p = d.get("payload") or {}
         if op in ("delete", "insert"):
             return None
-        if op in ("update", "transform"):
-            # Both rewrite values within ONE column and leave the row set alone,
-            # so only that column's profile is stale. A transform very often
-            # changes the column's TYPE (that is the point of `to_number`), which
-            # is exactly why it must be re-profiled rather than assumed.
+        if op == "update":
+            # Rewrites values within ONE column and leaves the row set alone, so
+            # only that column's profile is stale. The new values can change the
+            # column's TYPE, which is why it is re-profiled rather than assumed.
             col = p.get("column")
             if not col:
                 return None

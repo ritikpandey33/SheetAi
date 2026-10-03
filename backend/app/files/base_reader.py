@@ -41,14 +41,14 @@ from typing import Any
 
 import duckdb
 
-from app.ai.projection import ROWID, _apply_deltas
+from app.ai.projection import ROWID, _apply_deltas, _attach_fingerprint, _attach_tables
 from app.files.base_store import get_base_file_store
 
 CACHE_SIZE = 4
 MAX_WINDOW = 5_000
 
-# base_file_url -> (connection, delta version the `data` table currently reflects)
-_cache: "OrderedDict[str, tuple[duckdb.DuckDBPyConnection, int]]" = OrderedDict()
+# base_file_url -> (connection, delta version it reflects, attachment fingerprint)
+_cache: "OrderedDict[str, tuple[duckdb.DuckDBPyConnection, int, tuple]]" = OrderedDict()
 
 
 def _lit(path: str) -> str:
@@ -59,47 +59,58 @@ def _version(deltas: list[dict]) -> int:
     return deltas[-1]["seq"] if deltas else 0
 
 
-def _connect(base_file_url: str, deltas: list[dict]) -> duckdb.DuckDBPyConnection:
+def _connect(
+    base_file_url: str, deltas: list[dict], attachments: list[dict] | None = None
+) -> duckdb.DuckDBPyConnection:
     path = get_base_file_store().readable_path(base_file_url)
     con = duckdb.connect()
     # A real table (not a view): deltas mutate it. Raw values are preserved.
     con.execute(f"CREATE TABLE base_raw AS SELECT * FROM read_parquet({_lit(path)})")
+    # Attached tables BEFORE replay: a stored write can read from one ("fill
+    # Country from the vendor list"), and replaying it without the table
+    # broke the grid for that sheet — problems/2026-10-01-02.
+    _attach_tables(con, attachments or [])
     _apply_deltas(con, "base_raw", deltas)
     return con
 
 
-def get_connection(base_file_url: str, deltas: list[dict]) -> duckdb.DuckDBPyConnection:
+def get_connection(
+    base_file_url: str, deltas: list[dict], attachments: list[dict] | None = None
+) -> duckdb.DuckDBPyConnection:
     want = _version(deltas)
+    fingerprint = _attach_fingerprint(attachments)
     hit = _cache.get(base_file_url)
 
     if hit is not None:
-        con, have = hit
-        if have == want:
-            _cache.move_to_end(base_file_url)
-            return con
-        if have < want:
-            pending = [d for d in deltas if int(d.get("seq", 0)) > have]
-            # Only advance if the list actually bridges the gap; a short list
-            # would silently skip changes, which is worse than a slow rebuild.
-            oldest = min((int(d.get("seq", 0)) for d in pending), default=want + 1)
-            if pending and oldest <= have + 1:
-                _apply_deltas(con, "base_raw", pending)
-                _cache[base_file_url] = (con, want)
+        con, have, have_fp = hit
+        if have_fp == fingerprint:
+            if have == want:
                 _cache.move_to_end(base_file_url)
                 return con
-        # have > want (undo) or an unbridgeable gap — the cached table cannot be
-        # walked forward to the requested state. Rebuild.
+            if have < want:
+                pending = [d for d in deltas if int(d.get("seq", 0)) > have]
+                # Only advance if the list actually bridges the gap; a short list
+                # would silently skip changes, which is worse than a slow rebuild.
+                oldest = min((int(d.get("seq", 0)) for d in pending), default=want + 1)
+                if pending and oldest <= have + 1:
+                    _apply_deltas(con, "base_raw", pending)
+                    _cache[base_file_url] = (con, want, fingerprint)
+                    _cache.move_to_end(base_file_url)
+                    return con
+        # have > want (undo), an unbridgeable gap, or a different set of
+        # attached tables — the cached table cannot be walked to the requested
+        # state. Rebuild.
         try:
             con.close()
         except duckdb.Error:
             pass
         _cache.pop(base_file_url, None)
 
-    con = _connect(base_file_url, deltas)
-    _cache[base_file_url] = (con, want)
+    con = _connect(base_file_url, deltas, attachments)
+    _cache[base_file_url] = (con, want, fingerprint)
     _cache.move_to_end(base_file_url)
     while len(_cache) > CACHE_SIZE:
-        _, (old, _v) = _cache.popitem(last=False)
+        _, (old, _v, _f) = _cache.popitem(last=False)
         try:
             old.close()
         except duckdb.Error:
@@ -108,7 +119,8 @@ def get_connection(base_file_url: str, deltas: list[dict]) -> duckdb.DuckDBPyCon
 
 
 def read_window(
-    base_file_url: str, deltas: list[dict], start: int, count: int
+    base_file_url: str, deltas: list[dict], start: int, count: int,
+    attachments: list[dict] | None = None,
 ) -> dict[str, Any]:
     """Display rows [start, start+count) after deltas, in __rowid order.
 
@@ -117,7 +129,7 @@ def read_window(
     """
     count = max(0, min(int(count), MAX_WINDOW))
     start = max(0, int(start))
-    con = get_connection(base_file_url, deltas)
+    con = get_connection(base_file_url, deltas, attachments)
 
     total = int(con.execute("SELECT COUNT(*) FROM base_raw").fetchone()[0])
     cur = con.execute(

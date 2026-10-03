@@ -44,8 +44,8 @@ def store(tmp_path, monkeypatch):
     yield st
     for entry, _version in P._base_cache.values():
         entry[0].close()
-    for con, _version in R._cache.values():
-        con.close()
+    for entry in R._cache.values():
+        entry[0].close()
     P._base_cache.clear()
     R._cache.clear()
 

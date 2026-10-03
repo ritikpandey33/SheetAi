@@ -25,10 +25,13 @@ from __future__ import annotations
 
 from app.ai.projection import ROWID
 
-# Writes the CLIENT may request through /sheets/{id}/write. Deliberately NOT
-# model-facing: `validators.ALLOWED_ACTIONS` no longer contains any of them, so
-# the AI cannot emit these names at all — it uses run_sql. `set_cells_by_rowid`
-# in particular addresses rows by __rowid, which the model has no way to know.
+# Structured writes, translated here rather than written as SQL. Two are
+# client-only and the model cannot emit them (`validators.ALLOWED_ACTIONS` does
+# not list them): `set_cells_by_rowid` addresses rows by __rowid, which the model
+# has no way to know, and `rename_header` comes from the grid UI. The third,
+# `append_rows`, IS model-facing on purpose: rows parsed from an uploaded
+# document arrive as a structured payload that can be checked against the file,
+# where a model-written INSERT is exactly where invented values would hide.
 WRITE_ACTIONS = {
     "set_cells_by_rowid",
     "rename_header",

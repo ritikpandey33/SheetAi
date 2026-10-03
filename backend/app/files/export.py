@@ -26,7 +26,7 @@ from typing import Any
 
 import duckdb
 
-from app.ai.projection import ROWID, _apply_deltas, _lit
+from app.ai.projection import ROWID, _apply_deltas, _attach_tables, _lit
 from app.files.base_store import get_base_file_store
 
 # What the client may ask for. Anything else is rejected rather than guessed at.
@@ -60,6 +60,7 @@ def export_sheet(
     fmt: str,
     *,
     out_dir: str | None = None,
+    attachments: list[dict] | None = None,
 ) -> str:
     """Write the sheet's current state to a temp file. Returns its path.
 
@@ -85,6 +86,9 @@ def export_sheet(
         # it cannot write a file — and an export must never be able to disturb
         # the cache a live grid is reading from.
         con.execute(f"CREATE TABLE base_raw AS SELECT * FROM read_parquet({_lit(path)})")
+        # A stored write may read from an attached table; it must exist to
+        # replay (problems/2026-10-01-02).
+        _attach_tables(con, attachments or [])
         _apply_deltas(con, "base_raw", deltas or [])
 
         cols = [

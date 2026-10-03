@@ -91,3 +91,24 @@ def to_projection_dicts(rows) -> list[dict]:
         }
         for r in rows
     ]
+
+
+def deltas_reading_table(deltas: list[dict], table_name: str) -> int:
+    """How many stored changes mention `table_name`.
+
+    A `sql` delta is replayed verbatim on every rebuild, so one that reads an
+    attached table needs that table for as long as the delta exists. Deleting
+    the attachment first would leave the sheet unable to load at all.
+
+    A word match on the statement, not a parse: it can over-count (the name
+    appearing inside a string literal), which only ever refuses a delete that
+    would have been safe — never allows one that breaks the sheet.
+    """
+    pattern = re.compile(
+        r'(?<![A-Za-z0-9_])"?' + re.escape(table_name) + r'"?(?![A-Za-z0-9_])',
+        re.IGNORECASE,
+    )
+    return sum(
+        1 for d in deltas or []
+        if d.get("op") == "sql" and pattern.search((d.get("payload") or {}).get("sql") or "")
+    )

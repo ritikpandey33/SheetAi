@@ -284,7 +284,9 @@ async def ai_chat(
             get_base_projection, sheet.base_file_url, base_headers, sheet.name,
             base_deltas, base_attachments,
         )
-        sample = await asyncio.to_thread(read_window, sheet.base_file_url, base_deltas, 0, 5)
+        sample = await asyncio.to_thread(
+            read_window, sheet.base_file_url, base_deltas, 0, 5, base_attachments
+        )
         context_dict = {
             "headers": [c["header"] for c in base_cols],
             "sample_rows": sample.get("rows", []),
