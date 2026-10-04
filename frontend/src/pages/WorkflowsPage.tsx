@@ -276,6 +276,10 @@ const SetupForm = ({
 
       <label className="flex flex-col gap-1">
         <span className="text-[12px] text-text-secondary">Sheet to fill</span>
+        <span className="text-[11px] text-text-muted">
+          The sheet the incoming rows are added to, in its columns. Pick one you already have,
+          or upload a new file below.
+        </span>
         <select
           className={input}
           value={draft.targetSheetId}
@@ -283,20 +287,23 @@ const SetupForm = ({
             setDraft({ ...draft, targetSheetId: e.target.value, mapping: {}, dedupeKey: [] })
           }
         >
-          <option value="">Choose a sheet…</option>
+          <option value="">Pick one of your existing sheets…</option>
           {sheets.map((s) => (
             <option key={s.id} value={s.id}>
               {s.label}
             </option>
           ))}
         </select>
-        <span className="text-[11px] text-text-muted">
-          Incoming rows are added to this sheet, in its columns.
-        </span>
+        {draft.targetSheetId && (
+          <span className="text-[11.5px] text-accent-green-text">
+            Rows will be added to:{' '}
+            {sheets.find((s) => s.id === draft.targetSheetId)?.label ?? 'the selected sheet'}
+          </span>
+        )}
       </label>
 
       <div className="-mt-3 flex flex-wrap items-center gap-2">
-        <span className="text-[12px] text-text-secondary">or</span>
+        <span className="text-[12px] text-text-secondary">or, if the sheet isn't in SheetAI yet:</span>
         <button
           type="button"
           className={btn}
@@ -304,11 +311,11 @@ const SetupForm = ({
           onClick={() => templateRef.current?.click()}
         >
           <Upload size={12} className="inline mr-1 -mt-0.5" />
-          {uploading ? 'Uploading…' : 'Upload a template or sheet'}
+          {uploading ? 'Uploading…' : 'Upload a file from your computer'}
         </button>
         {projects.length > 1 && (
           <label className="flex items-center gap-1 text-[11.5px] text-text-secondary">
-            into
+            and keep it in the project
             <select
               className={`${input} py-1`}
               value={uploadProjectId || projects[0].id}
@@ -330,8 +337,9 @@ const SetupForm = ({
           onChange={(e) => uploadTemplate(e.target.files?.[0])}
         />
         <span className="basis-full text-[11px] text-text-muted">
-          A .csv, .xlsx or .xls. A file with only a header row works: it becomes an empty sheet
-          with those columns. A workbook's first tab is used.
+          A .csv, .xlsx or .xls. It becomes a new sheet and is selected above for you. A file
+          with only a header row works: it becomes an empty sheet with those columns. A
+          workbook's first tab is used.
         </span>
         {uploadError && <span className="basis-full text-[12px] text-red-700">{uploadError}</span>}
       </div>
