@@ -22,6 +22,7 @@ import {
   Workflow as WorkflowIcon,
 } from 'lucide-react';
 import { useProjectStore } from '../stores/projectStore';
+import { OverviewExtras } from '../components/workflows/OverviewExtras';
 import {
   createPipeline,
   deleteWorkflow,
@@ -1415,6 +1416,8 @@ export const WorkflowsPage = () => {
                 })
               )}
             </div>
+
+            {summary && <OverviewExtras summary={summary} />}
 
             {replays.length > 0 && (
               <div className="mt-6">

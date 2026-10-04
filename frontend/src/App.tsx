@@ -8,6 +8,7 @@ import { ProjectPage } from './pages/ProjectPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { WorkflowsPage } from './pages/WorkflowsPage';
 import { RunPage } from './pages/RunPage';
+import { ActivityPage } from './pages/ActivityPage';
 import { AssistantPanel } from './components/workflows/AssistantPanel';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { Layout } from './components/Layout';
@@ -95,6 +96,20 @@ function App() {
             }
           />
         ))}
+        {/* Everything the workflows did. Declared as its own route so "activity"
+            is never read as a workflow id. */}
+        <Route
+          path="/workflows/activity"
+          element={
+            <ProtectedRoute>
+              <Layout>
+                <WithAssistant>
+                  <ActivityPage />
+                </WithAssistant>
+              </Layout>
+            </ProtectedRoute>
+          }
+        />
         {/* One file that came into a workflow: its rows, and what was held and why */}
         <Route
           path="/workflows/:workflowId/runs/:runId"

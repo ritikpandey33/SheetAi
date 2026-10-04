@@ -252,6 +252,20 @@ async def _stage_document(
     }
 
 
+def _log(run: WorkflowRun, action: str, **fields) -> None:
+    """Note something that was done to this run, with the time it was done.
+
+    The activity log is read from these notes. Before 2026-10-04 only the
+    RESULT of a run was kept, so an older run can say what it added but not
+    when a row was fixed or left out. Does not commit.
+    """
+    report = dict(run.report or {})
+    report["log"] = list(report.get("log") or []) + [
+        {"at": datetime.utcnow().isoformat(), "action": action, **fields}
+    ]
+    run.report = report
+
+
 def _decisions(run: WorkflowRun) -> dict:
     """The user's per-row choices on held rows: {"add": [...], "exclude": [...]}."""
     d = (run.report or {}).get("decisions") or {}
@@ -484,6 +498,7 @@ async def land_run(
                 "rows": len(m["rows"]),
                 "landing": landing_no,
                 "src": m["sources"],
+                "at": datetime.utcnow().isoformat(),
             })
 
         report = dict(run.report or {})
@@ -494,6 +509,11 @@ async def land_run(
             "targets": _report_targets(measured),
         })
         run.report = report
+        if landed:
+            _log(run, "added", rows=sum(e["rows"] for e in landed),
+                 sheets=[e["sheet_name"] for e in landed],
+                 held=measured[0]["held_total"],
+                 duplicates=sum(m["plan"]["duplicates"] for m in measured))
         run.landed = list(run.landed or []) + landed
         # Rows held back by a rule are still waiting in staging.
         run.status = "needs_review" if measured[0]["held_total"] else "landed"
@@ -850,6 +870,8 @@ async def act_on_rows(
             "payload": {"sql": pl.fix_value_sql(source_col, ids[0], body.value)},
             "summary": f"Fixed {body.column} on an incoming row",
         }])
+        _log(run, "fixed", rows=1, column=body.column, value=body.value)
+        await db.commit()
     else:
         d = _decisions(run)
         add, exclude = set(d["add"]), set(d["exclude"])
@@ -865,6 +887,8 @@ async def act_on_rows(
         report = dict(run.report or {})
         report["decisions"] = {"add": sorted(add), "exclude": sorted(exclude)}
         run.report = report
+        _log(run, {"add_anyway": "added_anyway", "leave_out": "left_out",
+                   "hold": "put_back"}[body.action], rows=len(ids))
         await db.commit()
 
     await process_run(db, current_user, workflow, run, staging)
@@ -990,6 +1014,8 @@ async def undo_run(
         reverted = await revert_last_batch(db, uuid.UUID(entry["sheet_id"]))
         urls.extend((reverted or {}).get("files", []))
     taken = {e["batch_id"] for e in latest}
+    _log(run, "undone", rows=sum(int(e.get("rows") or 0) for e in latest),
+         sheets=[e.get("sheet_name") for e in latest])
     run.landed = [e for e in run.landed if e["batch_id"] not in taken]
     if run.landed:
         # Earlier landings stay; the rows of this one are waiting again.

@@ -60,6 +60,10 @@ from app.api.workflow_runs import router as runs_router, workflow_router as work
 app.include_router(workflow_runs_router, prefix="/api/workflows", tags=["Workflows"])
 app.include_router(runs_router, prefix="/api/workflow-runs", tags=["Workflows"])
 
+# The activity log: every event, read back from runs and emails.
+from app.api.workflow_activity import router as workflow_activity_router
+app.include_router(workflow_activity_router, prefix="/api/workflow-activity", tags=["Workflows"])
+
 # The assistant on the workflow screens: read-only answers from live state.
 from app.api.workflow_assistant import router as workflow_assistant_router
 app.include_router(workflow_assistant_router, prefix="/api/workflow-assistant", tags=["Workflows"])

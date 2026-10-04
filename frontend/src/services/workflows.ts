@@ -338,6 +338,11 @@ export interface WorkflowsSummary {
   active: number;
   /** Runs waiting for the user to look at the counts and add the rows. */
   waiting: number;
+  /** Rows held this week, per rule, most first. */
+  held_by_rule?: { rule: string; rows: number }[];
+  /** Files this week by what became of them: added | held | waiting | nothing | failed. */
+  outcomes?: Record<string, number>;
+  recent_runs?: (RunBrief & { rows_in: number })[];
   /** Measured over the last 7 days. */
   week: {
     files: number;
@@ -408,3 +413,27 @@ export type RowDecision =
 
 export const actOnRows = async (runId: string, body: RowDecision): Promise<WorkflowRun> =>
   (await api.post(`/api/workflow-runs/${runId}/rows`, body)).data;
+
+// ── Activity log ─────────────────────────────────────────────────────────────
+
+export interface ActivityEvent {
+  at: string;
+  kind: 'received' | 'added' | 'decision' | 'undone' | 'failed' | 'email';
+  text: string;
+  chip: string | null;
+  tone: 'green' | 'amber' | 'red' | 'purple' | 'grey';
+  /** review / open -> the file's page; sheet -> the target sheet; emails -> the workflow */
+  action: 'review' | 'open' | 'sheet' | 'emails';
+  workflow_id: string | null;
+  workflow_name: string;
+  run_id?: string;
+  sheet?: { sheet_id: string; project_id: string };
+}
+
+export const listActivity = async (params: {
+  workflow_id?: string;
+  kind?: string;
+  days?: number;
+  q?: string;
+}): Promise<{ events: ActivityEvent[]; total: number; workflows: { id: string; name: string }[] }> =>
+  (await api.get('/api/workflow-activity', { params })).data;

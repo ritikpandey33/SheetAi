@@ -41,6 +41,14 @@ export const SideNav = ({ waiting }: { waiting: number }) => {
     },
   ];
 
+  // Under Workflows, while in that section. Only screens that exist.
+  const onWorkflows = location.pathname.startsWith('/workflows');
+  const onActivity = location.pathname.startsWith('/workflows/activity');
+  const sub = [
+    { to: '/workflows', label: 'Overview', active: onWorkflows && !onActivity },
+    { to: '/workflows/activity', label: 'Activity log', active: onActivity },
+  ];
+
   return (
     <nav
       className={`shrink-0 bg-nav text-nav-text border-r border-nav-line flex flex-col transition-[width] duration-150 ${
@@ -54,8 +62,8 @@ export const SideNav = ({ waiting }: { waiting: number }) => {
       )}
       <div className={`flex flex-col gap-1 ${collapsed ? 'px-2 pt-4' : 'px-3'}`}>
         {items.map((it) => (
+          <div key={it.label} className="flex flex-col gap-1">
           <NavLink
-            key={it.label}
             to={it.to}
             title={collapsed ? it.label : undefined}
             className={`flex items-center gap-3 rounded-lg h-10 text-[13px] font-medium transition-colors ${
@@ -79,6 +87,24 @@ export const SideNav = ({ waiting }: { waiting: number }) => {
               </span>
             )}
           </NavLink>
+          {it.label === 'Workflows' && onWorkflows && !collapsed && (
+            <div className="flex flex-col gap-1 pl-9 pb-1">
+              {sub.map((s) => (
+                <NavLink
+                  key={s.label}
+                  to={s.to}
+                  className={`self-start text-[12.5px] rounded-full px-3 py-1 border transition-colors ${
+                    s.active
+                      ? 'border-brand/70 bg-brand/20 text-white'
+                      : 'border-nav-line text-nav-text hover:text-white hover:bg-nav-hover'
+                  }`}
+                >
+                  {s.label}
+                </NavLink>
+              ))}
+            </div>
+          )}
+          </div>
         ))}
       </div>
 

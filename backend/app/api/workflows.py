@@ -204,6 +204,30 @@ async def workflows_summary(
         }
 
     names = {str(w.id): w.name for w in flows}
+
+    # Held rows by rule, this week. A row that breaks two rules counts under
+    # both: the question this answers is "which rule is catching things".
+    by_rule: dict[str, int] = {}
+    for r in recent:
+        for rule in (r.report or {}).get("rules") or []:
+            if rule.get("failing") and rule.get("severity") != "warn":
+                by_rule[rule["name"]] = by_rule.get(rule["name"], 0) + int(rule["failing"])
+
+    def outcome(r) -> str:
+        if r.status == "failed":
+            return "failed"
+        if r.status == "closed":
+            return "nothing"
+        if int((r.report or {}).get("held") or 0):
+            return "held"
+        if r.status in ("landed", "needs_review"):
+            return "added"
+        return "waiting"
+
+    outcomes: dict[str, int] = {}
+    for r in recent:
+        outcomes[outcome(r)] = outcomes.get(outcome(r), 0) + 1
+
     waiting_runs = [
         {**brief(r), "workflow_name": names.get(str(r.workflow_id), "")}
         for r in sorted(runs, key=lambda r: r.created_at or since, reverse=True)
@@ -218,6 +242,17 @@ async def workflows_summary(
         "workflows": len(flows),
         "active": sum(1 for w in flows if w.kind == "pipeline"),
         "waiting": sum(1 for r in runs if r.status in _WAITING),
+        "held_by_rule": [
+            {"rule": k, "rows": v}
+            for k, v in sorted(by_rule.items(), key=lambda kv: -kv[1])[:8]
+        ],
+        # What became of each file this week. Every file is in exactly one.
+        "outcomes": outcomes,
+        "recent_runs": [
+            {**brief(r), "workflow_name": names.get(str(r.workflow_id), ""),
+             "rows_in": int((r.report or {}).get("rows_in") or 0)}
+            for r in sorted(runs, key=lambda r: r.created_at or since, reverse=True)[:8]
+        ],
         "week": {
             "files": len(recent),
             "rows_added": sum(landed_rows(r) for r in recent),
