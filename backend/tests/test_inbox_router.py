@@ -106,3 +106,23 @@ def test_a_failed_call_holds_the_document_for_the_user():
 def test_the_reason_names_the_workflow_that_took_it():
     assert "it went to Sales orders" in R.elsewhere_reason("order confirmation", "Not a product list.", ["Sales orders"])
     assert R.elsewhere_reason("brochure", "", []) == "Brochure is not something this workflow takes."
+
+
+# ── When the router is unsure, the workflow looks for itself ─────────────────
+
+from app.inbox import triage as T  # noqa: E402
+
+
+def test_the_workflows_own_check_sees_more_than_the_router_did():
+    long_doc = "cover letter " * 400 + "ORDER TABLE Order ID 900000203"   # the table is past 2,500 chars
+    shallow = T.build_messages(workflow_name="Sales", columns=["Order ID"], instructions="",
+                               email_note="Subject: x", filename="o.pdf", preview=long_doc)
+    deep = T.build_messages(workflow_name="Sales", columns=["Order ID"], instructions="",
+                            email_note="Subject: x", filename="o.pdf", preview=long_doc,
+                            sample_rows=[["900000201", "Europe"]],
+                            rules=["ship date must be on or after the order date"],
+                            preview_chars=T.DEEP_PREVIEW_CHARS)
+    assert "ORDER TABLE" not in shallow[1]["content"]
+    assert "ORDER TABLE" in deep[1]["content"]
+    assert "900000201" in deep[1]["content"]
+    assert "ship date must be on or after the order date" in deep[1]["content"]

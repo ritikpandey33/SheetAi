@@ -16,6 +16,9 @@ import json
 from typing import Awaitable, Callable
 
 PREVIEW_CHARS = 2_500
+# How much of the document a workflow reads when it checks for itself, after
+# the router could not tell. The answer may be on page three.
+DEEP_PREVIEW_CHARS = 12_000
 
 _SYSTEM = """You decide whether an email attachment is a document a data workflow should read.
 
@@ -33,6 +36,9 @@ def build_messages(
     email_note: str,
     filename: str,
     preview: str,
+    sample_rows: list[list] | None = None,
+    rules: list[str] | None = None,
+    preview_chars: int = PREVIEW_CHARS,
 ) -> list[dict]:
     parts = [
         f"WORKFLOW: {workflow_name}",
@@ -40,9 +46,22 @@ def build_messages(
     ]
     if instructions.strip():
         parts.append("WHAT THE USER SAID ABOUT THESE DOCUMENTS: " + instructions.strip())
+    if sample_rows:
+        parts.append(
+            "ROWS ALREADY IN ITS SHEET (what a record here looks like):\n"
+            + "\n".join(json.dumps(r, ensure_ascii=False, default=str) for r in sample_rows[:3])
+        )
+    if rules:
+        parts.append(
+            "RULES EVERY ROW MUST MEET (they show which fields matter):\n"
+            + "\n".join(f"- {r}" for r in rules[:12])
+        )
     parts.append("THE EMAIL:\n" + email_note.strip())
     parts.append(f"ATTACHMENT FILENAME: {filename}")
-    parts.append("START OF THE ATTACHMENT:\n" + (preview or "(no readable text)")[:PREVIEW_CHARS])
+    parts.append(
+        ("THE ATTACHMENT:\n" if preview_chars > PREVIEW_CHARS else "START OF THE ATTACHMENT:\n")
+        + (preview or "(no readable text)")[:preview_chars]
+    )
     return [
         {"role": "system", "content": _SYSTEM},
         {"role": "user", "content": "\n\n".join(parts)},

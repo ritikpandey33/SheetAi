@@ -287,6 +287,46 @@ async def process_attachments(
 
 # ── One message ──────────────────────────────────────────────────────────────
 
+async def _own_check(
+    db: AsyncSession, user: User, workflow: Workflow, call,
+    *, note: str, filename: str, document: str,
+) -> tuple[str, str]:
+    """The workflow looks for itself, after the router could not tell.
+
+    It has more to go on than the router did: far more of the document, real
+    rows from its own sheet, and its rules. Decided by the user 2026-10-04: if
+    the workflow recognises the document, it carries on exactly as it would
+    for any other file (including adding rows on its own, if it is set to).
+    """
+    from app.api.workflow_runs import _own_sheet
+    from app.db.delta_log import get_deltas
+    from app.files.attachments import get_sheet_attachments
+    from app.files.base_reader import read_window
+
+    columns = await _target_columns(db, user, workflow)
+    sample: list[list] = []
+    targets = workflow.targets or []
+    sheet = await _own_sheet(db, user, targets[0]["sheet_id"]) if targets else None
+    if sheet is not None and sheet.base_file_url:
+        try:
+            window = await asyncio.to_thread(
+                read_window, sheet.base_file_url, await get_deltas(db, sheet.id), 0, 3,
+                await get_sheet_attachments(db, sheet.id),
+            )
+            sample = window.get("rows") or []
+        except Exception:                                 # noqa: BLE001
+            sample = []   # an empty or unreadable sheet just means no examples
+    rules = [str(r.get("text") or r.get("name") or "") for r in (workflow.rules or [])]
+    return await triage.decide(
+        call,
+        workflow_name=workflow.name, columns=columns,
+        instructions=(workflow.source or {}).get("instructions") or "",
+        email_note=note, filename=filename, preview=document,
+        sample_rows=sample, rules=[r for r in rules if r],
+        preview_chars=triage.DEEP_PREVIEW_CHARS,
+    )
+
+
 # ── Routing one account's workflows together ─────────────────────────────────
 
 async def _candidate(db: AsyncSession, user: User, workflow: Workflow, call) -> dict:
@@ -380,6 +420,20 @@ async def route_attachments(
                 ("no", ""),
             )
             others = [n for n in taken_by if n != workflow.name]
+            checked_by = "router"
+            if decision == "unsure":
+                # The router could not tell. The workflow checks for itself,
+                # with more of the document, its own rows and its rules - and
+                # if it recognises the document, it gets on with it.
+                checked_by = "workflow"
+                try:
+                    decision, reason = await _own_check(
+                        db, user, workflow, call_json,
+                        note=note, filename=filename, document=text or preview,
+                    )
+                except Exception as e:                    # noqa: BLE001
+                    logger.exception("inbox: workflow's own check failed")
+                    decision, reason = "unsure", f"could not check this attachment ({str(e)[:120]})"
             if decision == "yes":
                 try:
                     run = await run_file(
@@ -388,6 +442,7 @@ async def route_attachments(
                     )
                     save(record, i, outcome="run", run_id=str(run.id),
                          run_status=run.status, reason=run.error or "", kind=kind,
+                         checked_by=checked_by,
                          workflow_id=str(workflow.id), workflow_name=workflow.name)
                 except HTTPException as e:
                     save(record, i, outcome="failed", reason=str(e.detail), kind=kind)
@@ -395,10 +450,11 @@ async def route_attachments(
                     logger.exception("inbox attachment failed")
                     save(record, i, outcome="failed", reason=str(e)[:300], kind=kind)
             elif decision == "no":
-                save(record, i, outcome="skipped", kind=kind,
+                save(record, i, outcome="skipped", kind=kind, checked_by=checked_by,
                      reason=router.elsewhere_reason(kind, reason, others))
             else:
-                save(record, i, outcome="unsure", kind=kind, reason=reason)
+                # Neither the router nor the workflow could tell: the user's call.
+                save(record, i, outcome="unsure", kind=kind, checked_by=checked_by, reason=reason)
             await db.commit()
 
 
