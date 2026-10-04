@@ -385,7 +385,9 @@ export interface RunDetail {
         received_at: string | null;
         files: { run_id: string; filename: string | null; status: RunStatus; held: number; rows_in: number }[];
       }
-    | { kind: 'upload'; received_at: string | null };
+    | { kind: 'upload'; received_at: string | null }
+    /** Uploaded by a supplier through an upload link. */
+    | { kind: 'link'; label: string; note: string; received_at: string | null };
   rules: { id: string; name: string; text: string; severity: 'block' | 'warn' }[];
   problem?: string | null;
   rows_in?: number;

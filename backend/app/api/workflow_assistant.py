@@ -95,7 +95,9 @@ def _run_line(r: WorkflowRun) -> str:
         f"{r.source_filename or 'file'}",
         f"status={r.status}",
         f"arrived {_when(r.created_at)}",
-        "by email" if r.inbound_message_id else "dropped in",
+        "by email" if r.inbound_message_id
+        else f"uploaded through the link for {(rep.get('link') or {}).get('label')}" if rep.get("link")
+        else "dropped in",
         f"rows in file={rep.get('rows_in', '?')}",
         f"added={added}",
         f"waiting to add={t.get('landing', 0)}",

@@ -549,8 +549,14 @@ async def run_file(
     text: str | None = None,
     email_note: str = "",
     inbound_message_id=None,
+    hold: bool = False,
+    max_bytes: int = 50 * 1024 * 1024,
 ) -> WorkflowRun:
     """Put one file through a pipeline workflow: stage, process, maybe land.
+
+    `hold` stops before landing even on an auto-add workflow: the caller wants
+    to look at the measured result first (an upload link accepts a file only
+    if nothing in it is held).
 
     The single entry point for every way a file arrives — the drop zone and
     the email inbox both come through here, so they cannot drift apart.
@@ -570,8 +576,10 @@ async def run_file(
             status_code=400,
             detail="Send a .csv, .xlsx, .xls, .pdf or an image (.png, .jpg).",
         )
-    if len(data) > 50 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="That file is over 50 MB.")
+    if len(data) > max_bytes:
+        raise HTTPException(
+            status_code=400, detail=f"That file is over {max_bytes // (1024 * 1024)} MB."
+        )
 
     document: dict | None = None
     if ext in _DOCUMENTS:
@@ -619,7 +627,7 @@ async def run_file(
     await db.commit()
 
     await process_run(db, user, workflow, run, staging)
-    if run.status == "ready" and workflow.auto_land:
+    if run.status == "ready" and workflow.auto_land and not hold:
         await land_run(db, user, workflow, run, staging)
     run.staging_project_id = staging.project_id          # for the view only
     return run
@@ -779,6 +787,10 @@ async def get_run_detail(
                     for r in siblings
                 ],
             }
+    link = (run.report or {}).get("link")
+    if out["source"] is None and link:
+        out["source"] = {"kind": "link", "label": link.get("label"), "note": link.get("note") or "",
+                         "received_at": run.created_at.isoformat() if run.created_at else None}
     if out["source"] is None:
         out["source"] = {"kind": "upload",
                          "received_at": run.created_at.isoformat() if run.created_at else None}

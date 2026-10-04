@@ -60,6 +60,12 @@ from app.api.workflow_runs import router as runs_router, workflow_router as work
 app.include_router(workflow_runs_router, prefix="/api/workflows", tags=["Workflows"])
 app.include_router(runs_router, prefix="/api/workflow-runs", tags=["Workflows"])
 
+# Upload links: a supplier sends a file to one workflow without an account.
+# `public_router` is the only API reachable without signing in besides auth.
+from app.api.upload_links import workflow_router as links_router, public_router as public_upload_router
+app.include_router(links_router, prefix="/api/workflows", tags=["Workflows"])
+app.include_router(public_upload_router, prefix="/api/public/upload", tags=["Public"])
+
 # Reconciliations: two sheets compared by a key, run whenever opened.
 from app.api.reconciliations import router as reconciliations_router
 app.include_router(reconciliations_router, prefix="/api/reconciliations", tags=["Workflows"])

@@ -126,7 +126,7 @@ export const RunPage = () => {
             </button>
             <span className="mx-1.5">›</span>
             <span className="text-text-primary">
-              {source.kind === 'email' ? 'Email' : 'File you dropped in'} · {when(source.received_at)}
+              {source.kind === 'email' ? 'Email' : source.kind === 'link' ? 'Upload link' : 'File you dropped in'} · {when(source.received_at)}
             </span>
           </div>
           {target && (
@@ -149,6 +149,8 @@ export const RunPage = () => {
                   {when(source.received_at)} · {source.files.length}{' '}
                   {source.files.length === 1 ? 'attachment' : 'attachments'}
                 </>
+              ) : source.kind === 'link' ? (
+                <>Uploaded by {source.label} through their upload link · {when(source.received_at)}</>
               ) : (
                 <>Dropped in {when(source.received_at)}</>
               )}
@@ -180,6 +182,13 @@ export const RunPage = () => {
         {(data.problem || run.status === 'failed') && (
           <div className="mt-4 text-[13px] text-accent-red-text bg-accent-red-bg rounded-lg px-4 py-3">
             {data.problem || run.error}
+          </div>
+        )}
+
+        {source.kind === 'link' && source.note && (
+          <div className="mt-4 bg-white border border-border rounded-xl px-4 py-3 text-[13px]">
+            <span className="text-text-muted">Note from {source.label}: </span>
+            <span className="text-text-primary">“{source.note}”</span>
           </div>
         )}
 

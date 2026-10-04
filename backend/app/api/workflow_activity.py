@@ -43,7 +43,9 @@ def _run_events(run: WorkflowRun, wf_name: str, sheets: dict) -> list[dict]:
 
     # 1. It arrived and was read.
     failing = [r for r in rep.get("rules") or [] if r.get("failing") and r.get("severity") != "warn"]
-    how = "by email" if run.inbound_message_id else "dropped in"
+    link = (rep.get("link") or {}).get("label")
+    how = ("by email" if run.inbound_message_id
+           else f"uploaded through the link for {link}" if link else "dropped in")
     if run.status == "failed" and not (run.landed or []):
         events.append({**base, "at": _iso(run.created_at), "kind": "failed",
                        "text": f"Couldn't use {name} ({how}): {run.error or 'unknown problem'}. 0 rows added.",

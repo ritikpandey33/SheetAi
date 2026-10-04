@@ -29,8 +29,11 @@ file, talk to it in plain English, get clean, queryable data back at any scale. 
 > **State of the code:** every sheet is a Parquet base file + delta log; the AI reads and writes
 > through `run_sql` (D22); the agentic layer is built on **pydantic-ai** (`app/ai/agent.py`),
 > not LangChain; formatting is stored as rules. The DB is at migration `a3e8d5b1c704`.
-> **Workflows full build in progress** — plan `docs/plans/2026-10-04-workflow-full-build.md`;
-> slice 1 (run page, held-row fix / add anyway / leave out, D26) built 2026-10-04.
+> **Workflows full build: every page from the mockups is built (2026-10-04)** — plan
+> `docs/plans/2026-10-04-workflow-full-build.md`: run page (D26), assistant panel, create by
+> chat (D29, `/workflows/new`), activity log, overview charts, reconciliation (D30), supplier
+> upload links (D31, public `/u/:token`). **What was knowingly skipped is in
+> `docs/plans/left-for-later.md` — read it before promising a feature exists.**
 > **Chat streams (D25):** `/api/ai/chat/stream`, thinking via OpenAI's Responses API;
 > verified end to end against the backend, not yet in a browser.
 > **Formatting has no undo** (only data deltas do); header-row formatting was never painted until 2026-10-03.

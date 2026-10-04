@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { useProjectStore } from '../stores/projectStore';
 import { OverviewExtras } from '../components/workflows/OverviewExtras';
+import { LinksPanel } from '../components/workflows/LinksPanel';
 import {
   createPipeline,
   deleteWorkflow,
@@ -1034,7 +1035,7 @@ export const WorkflowsPage = () => {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [mailboxConfigured, setMailboxConfigured] = useState(false);
   const [summary, setSummary] = useState<WorkflowsSummary | null>(null);
-  const [tab, setTab] = useState<'happened' | 'checks' | 'emails'>('happened');
+  const [tab, setTab] = useState<'happened' | 'checks' | 'emails' | 'links'>('happened');
   const [landing, setLanding] = useState(false);
 
   const loadSummary = useCallback(() => {
@@ -1701,6 +1702,7 @@ export const WorkflowsPage = () => {
                     { id: 'happened' as const, label: 'What happened', count: runs.length },
                     { id: 'checks' as const, label: 'What it checks', count: selected.rules.length },
                     ...(selected.email_enabled ? [{ id: 'emails' as const, label: 'Emails', count: undefined }] : []),
+                    { id: 'links' as const, label: 'Upload links', count: undefined },
                   ].map((t) => (
                     <button
                       key={t.id}
@@ -1791,6 +1793,8 @@ export const WorkflowsPage = () => {
                       )}
                     </div>
                   )}
+
+                  {tab === 'links' && <LinksPanel workflowId={selected.id} />}
 
                   {tab === 'emails' && selected.email_enabled && (
                     <InboxPanel

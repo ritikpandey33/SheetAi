@@ -10,6 +10,7 @@ import { WorkflowsPage } from './pages/WorkflowsPage';
 import { RunPage } from './pages/RunPage';
 import { ActivityPage } from './pages/ActivityPage';
 import { BuilderPage } from './pages/BuilderPage';
+import { UploadLinkPage } from './pages/UploadLinkPage';
 import { ReconciliationsPage } from './pages/ReconciliationsPage';
 import { ReconciliationPage } from './pages/ReconciliationPage';
 import { AssistantPanel } from './components/workflows/AssistantPanel';
@@ -47,6 +48,8 @@ function App() {
         <Route path="/test" element={<UniverTest />} />
         <Route path="/bench" element={<BenchPage />} />
         <Route path="/bench-windowed" element={<WindowedBenchPage />} />
+        {/* A supplier's upload page. Public on purpose: no ProtectedRoute, no frame. */}
+        <Route path="/u/:token" element={<UploadLinkPage />} />
         <Route path="/login" element={<LoginPage />} />
         <Route path="/register" element={<RegisterPage />} />
         
