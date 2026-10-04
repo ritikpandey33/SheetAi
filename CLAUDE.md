@@ -14,6 +14,11 @@ file, talk to it in plain English, get clean, queryable data back at any scale. 
   dates rather than trusting the tail.
 - Doc map + how docs are organised: **`docs/README.md`**.
 
+> **▶ NEXT SESSION STARTS WITH DEPLOYMENT (the user's decision, 2026-10-05) — before any
+> feature.** Frontend on Vercel; backend on an always-on server with a disk (Railway / Render /
+> Fly.io / VPS), NOT Vercel functions; database stays on Supabase. Plan and the reasons:
+> `docs/plans/2026-10-05-deployment.md`. Nothing for it is written yet (no Dockerfile).
+>
 > **⏸ Paused 2026-10-05. Read `docs/work_progress/2026-10-05-handoff-where-we-stopped.md`
 > first** — what was built 1-4 Oct, what the user has and has not tested, the problems found,
 > and what is open. Work is on branch `new-frame` (pushed), not yet merged into `main`.
