@@ -10,6 +10,8 @@ import { WorkflowsPage } from './pages/WorkflowsPage';
 import { RunPage } from './pages/RunPage';
 import { ActivityPage } from './pages/ActivityPage';
 import { BuilderPage } from './pages/BuilderPage';
+import { ReconciliationsPage } from './pages/ReconciliationsPage';
+import { ReconciliationPage } from './pages/ReconciliationPage';
 import { AssistantPanel } from './components/workflows/AssistantPanel';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { Layout } from './components/Layout';
@@ -97,6 +99,27 @@ function App() {
             }
           />
         ))}
+        {/* Reconciliations: two sheets compared by a key. */}
+        <Route
+          path="/workflows/reconciliations"
+          element={
+            <ProtectedRoute>
+              <Layout>
+                <ReconciliationsPage />
+              </Layout>
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/workflows/reconciliations/:recId"
+          element={
+            <ProtectedRoute>
+              <Layout>
+                <ReconciliationPage />
+              </Layout>
+            </ProtectedRoute>
+          }
+        />
         {/* A new workflow, set up by describing it. Its own conversation, so
             no assistant panel beside it. */}
         <Route

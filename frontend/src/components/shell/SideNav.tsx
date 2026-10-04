@@ -44,9 +44,11 @@ export const SideNav = ({ waiting }: { waiting: number }) => {
   // Under Workflows, while in that section. Only screens that exist.
   const onWorkflows = location.pathname.startsWith('/workflows');
   const onActivity = location.pathname.startsWith('/workflows/activity');
+  const onRecon = location.pathname.startsWith('/workflows/reconciliations');
   const sub = [
-    { to: '/workflows', label: 'Overview', active: onWorkflows && !onActivity },
+    { to: '/workflows', label: 'Overview', active: onWorkflows && !onActivity && !onRecon },
     { to: '/workflows/activity', label: 'Activity log', active: onActivity },
+    { to: '/workflows/reconciliations', label: 'Reconciliations', active: onRecon },
   ];
 
   return (

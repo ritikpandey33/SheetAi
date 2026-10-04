@@ -153,7 +153,9 @@ async def list_workflows(
     rows = (
         await db.execute(
             select(Workflow)
-            .where(Workflow.user_id == current_user.id)
+            # Reconciliations are stored as workflows of their own kind and
+            # have their own list (api/reconciliations.py).
+            .where(Workflow.user_id == current_user.id, Workflow.kind != "reconcile")
             .order_by(Workflow.created_at.desc())
         )
     ).scalars().all()
@@ -170,7 +172,8 @@ async def workflows_summary(
     from datetime import datetime, timedelta
 
     flows = (
-        await db.execute(select(Workflow).where(Workflow.user_id == current_user.id))
+        await db.execute(select(Workflow).where(
+            Workflow.user_id == current_user.id, Workflow.kind != "reconcile"))
     ).scalars().all()
     runs = (
         await db.execute(select(WorkflowRun).where(WorkflowRun.user_id == current_user.id))

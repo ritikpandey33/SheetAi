@@ -60,6 +60,10 @@ from app.api.workflow_runs import router as runs_router, workflow_router as work
 app.include_router(workflow_runs_router, prefix="/api/workflows", tags=["Workflows"])
 app.include_router(runs_router, prefix="/api/workflow-runs", tags=["Workflows"])
 
+# Reconciliations: two sheets compared by a key, run whenever opened.
+from app.api.reconciliations import router as reconciliations_router
+app.include_router(reconciliations_router, prefix="/api/reconciliations", tags=["Workflows"])
+
 # Building a workflow by describing it: chat -> draft -> tried on an example.
 from app.api.workflow_builder import router as workflow_builder_router
 app.include_router(workflow_builder_router, prefix="/api/workflow-builder", tags=["Workflows"])

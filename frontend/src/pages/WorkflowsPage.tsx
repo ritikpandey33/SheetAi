@@ -1182,7 +1182,7 @@ export const WorkflowsPage = () => {
   }, []);
 
   const pipelines = workflows.filter((w) => w.kind === 'pipeline');
-  const replays = workflows.filter((w) => w.kind !== 'pipeline');
+  const replays = workflows.filter((w) => w.kind === 'replay');
   // Waiting = nothing added yet, or some rows added and others still held.
   const waitingRun = runs.find((r) => r.status === 'ready' || r.status === 'needs_review');
 
