@@ -45,6 +45,9 @@ export interface Workflow {
   auto_land: boolean;
   /** What the user told the workflow about the documents it receives. */
   instructions: string;
+  /** What the email router believes this workflow takes — written by the AI
+   *  the first time an email is routed to it. Null until then. */
+  card?: string | null;
   email_enabled: boolean;
   allowed_senders: string[];
   /** Optional extra address for this workflow (`mailbox+tag@`); null when no
@@ -169,9 +172,13 @@ export interface LandedEntry {
   rows: number;
 }
 
-/** staged -> ready -> landed | needs_review (landed, some rows held);
- *  failed; undone. Nothing is in a target sheet before `landed`. */
-export type RunStatus = 'staged' | 'ready' | 'landed' | 'needs_review' | 'failed' | 'undone';
+/** staged -> ready -> landed | needs_review (some rows added, others still held
+ *  or waiting); failed; undone; closed. Nothing is in a target sheet before
+ *  `landed` / `needs_review`. */
+export type RunStatus =
+  | 'staged' | 'ready' | 'landed' | 'needs_review' | 'failed' | 'undone'
+  /** Nothing was added and nothing is waiting: all duplicates, or left out. */
+  | 'closed';
 
 export interface WorkflowRun {
   id: string;

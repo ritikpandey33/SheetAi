@@ -30,6 +30,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+# A run the user still has something to do on: nothing added yet, or some
+# rows added and others still held or waiting.
+_WAITING = ("ready", "needs_review")
+
+
 def _view(w: Workflow) -> dict:
     return {
         "id": str(w.id),
@@ -48,6 +53,9 @@ def _view(w: Workflow) -> dict:
         "targets": w.targets or [],
         "auto_land": bool(w.auto_land),
         "instructions": (w.source or {}).get("instructions") or "",
+        # What the email router believes this workflow takes (written by the
+        # model, see inbox/router.py). None until its first routed email.
+        "card": ((w.source or {}).get("card") or {}).get("text"),
         # Email intake. The address exists only when a mailbox is configured.
         "email_enabled": bool((w.source or {}).get("email_enabled")),
         "allowed_senders": (w.source or {}).get("allowed_senders") or [],
@@ -199,7 +207,7 @@ async def workflows_summary(
     waiting_runs = [
         {**brief(r), "workflow_name": names.get(str(r.workflow_id), "")}
         for r in sorted(runs, key=lambda r: r.created_at or since, reverse=True)
-        if r.status == "ready"
+        if r.status in _WAITING
     ]
 
     return {
@@ -209,7 +217,7 @@ async def workflows_summary(
         "waiting_runs": waiting_runs[:20],
         "workflows": len(flows),
         "active": sum(1 for w in flows if w.kind == "pipeline"),
-        "waiting": sum(1 for r in runs if r.status == "ready"),
+        "waiting": sum(1 for r in runs if r.status in _WAITING),
         "week": {
             "files": len(recent),
             "rows_added": sum(landed_rows(r) for r in recent),

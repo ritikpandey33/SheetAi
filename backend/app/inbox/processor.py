@@ -410,6 +410,179 @@ async def route_attachments(
             await db.commit()
             continue
 
+        # Decide for every workflow FIRST (the router's answer, or the
+        # workflow's own check where the router could not tell), then act - so
+        # a skipped file can name every workflow that took it.
+        verdicts: list[tuple[InboundMessage, Workflow, str, str, str]] = []
+        for record, workflow, _entry in live:
+            # Not shortlisted = too far from what this workflow takes to be
+            # worth a place in the routing call.
+            decision, reason = answers.get(str(workflow.id), ("no", ""))
+            checked_by = "router"
+            if decision == "unsure":
+                checked_by = "workflow"
+                try:
+                    decision, reason = await _own_check(
+                        db, user, workflow, call_json,
+                        note=note, filename=filename, document=text or preview,
+                    )
+                except Exception as e:                    # noqa: BLE001
+                    logger.exception("inbox: workflow's own check failed")
+                    decision, reason = "unsure", f"could not check this attachment ({str(e)[:120]})"
+            verdicts.append((record, workflow, decision, reason, checked_by))
+
+        taken_by = [w.name for _r, w, d, _why, _by in verdicts if d == "yes"]
+        for record, workflow, decision, reason, checked_by in verdicts:
+            others = [n for n in taken_by if n != workflow.name]
+            if decision == "yes":
+                try:
+                    run = await run_file(
+                        db, user, workflow, data, filename,
+                        text=text, email_note=note, inbound_message_id=record.id,
+                    )
+                    save(record, i, outcome="run", run_id=str(run.id),
+                         run_status=run.status, reason=run.error or "", kind=kind,
+                         checked_by=checked_by,
+                         workflow_id=str(workflow.id), workflow_name=workflow.name)
+                except HTTPException as e:
+                    save(record, i, outcome="failed", reason=str(e.detail), kind=kind)
+                except Exception as e:                    # noqa: BLE001
+                    logger.exception("inbox attachment failed")
+                    save(record, i, outcome="failed", reason=str(e)[:300], kind=kind)
+            elif decision == "no":
+                save(record, i, outcome="skipped", kind=kind, checked_by=checked_by,
+                     reason=router.elsewhere_reason(kind, reason, others))
+            else:
+                # Neither the router nor the workflow could tell: the user's call.
+                save(record, i, outcome="unsure", kind=kind, checked_by=checked_by, reason=reason)
+            await db.commit()
+
+
+# ── One message ──────────────────────────────────────────────────────────────
+
+async def _own_check(
+    db: AsyncSession, user: User, workflow: Workflow, call,
+    *, note: str, filename: str, document: str,
+) -> tuple[str, str]:
+    """The workflow looks for itself, after the router could not tell.
+
+    It has more to go on than the router did: far more of the document, real
+    rows from its own sheet, and its rules. Decided by the user 2026-10-04: if
+    the workflow recognises the document, it carries on exactly as it would
+    for any other file (including adding rows on its own, if it is set to).
+    """
+    from app.api.workflow_runs import _own_sheet
+    from app.db.delta_log import get_deltas
+    from app.files.attachments import get_sheet_attachments
+    from app.files.base_reader import read_window
+
+    columns = await _target_columns(db, user, workflow)
+    sample: list[list] = []
+    targets = workflow.targets or []
+    sheet = await _own_sheet(db, user, targets[0]["sheet_id"]) if targets else None
+    if sheet is not None and sheet.base_file_url:
+        try:
+            window = await asyncio.to_thread(
+                read_window, sheet.base_file_url, await get_deltas(db, sheet.id), 0, 3,
+                await get_sheet_attachments(db, sheet.id),
+            )
+            sample = window.get("rows") or []
+        except Exception:                                 # noqa: BLE001
+            sample = []   # an empty or unreadable sheet just means no examples
+    rules = [str(r.get("text") or r.get("name") or "") for r in (workflow.rules or [])]
+    return await triage.decide(
+        call,
+        workflow_name=workflow.name, columns=columns,
+        instructions=(workflow.source or {}).get("instructions") or "",
+        email_note=note, filename=filename, preview=document,
+        sample_rows=sample, rules=[r for r in rules if r],
+        preview_chars=triage.DEEP_PREVIEW_CHARS,
+    )
+
+
+# ── Routing one account's workflows together ─────────────────────────────────
+
+async def _candidate(db: AsyncSession, user: User, workflow: Workflow, call) -> dict:
+    """The workflow as the router sees it: its card, written once and kept
+    until the name, the target's columns or the document notes change."""
+    columns = await _target_columns(db, user, workflow)
+    source = dict(workflow.source or {})
+    instructions = source.get("instructions") or ""
+    digest = router.card_hash(workflow.name, columns, instructions)
+    card = router.stored_card(source, digest)
+    if card is None:
+        card = await router.write_card(call, workflow.name, columns, instructions)
+        source["card"] = {"text": card, "hash": digest}
+        workflow.source = source
+        await db.commit()
+    return {"id": str(workflow.id), "name": workflow.name, "card": card, "columns": columns}
+
+
+async def route_attachments(
+    db: AsyncSession, pairs: list[tuple[InboundMessage, Workflow]], user: User
+) -> None:
+    """Decide each attachment ONCE for all of one account's subscribed
+    workflows, then run it in the ones chosen.
+
+    `pairs`: each workflow with its own record of the message. Every record
+    ends with an outcome per attachment - the workflows that did not get a
+    document say who did, so nothing looks lost. Commits as it goes.
+    """
+    from app.api.workflow_runs import accepts, run_file
+    from app.ai.llm_json import call_json
+
+    first = pairs[0][0]
+    note = email_note(InboundMail(
+        message_id=first.message_id, from_addr=first.from_addr or "",
+        to_addrs=[], subject=first.subject or "", body_text=first.body_text or "",
+        received_at=first.received_at or datetime.utcnow(),
+    ))
+
+    def save(record: InboundMessage, i: int, **changes) -> None:
+        record.attachments = [
+            {**a, **changes} if a["index"] == i else a for a in record.attachments
+        ]
+
+    for i in [a["index"] for a in first.attachments or []]:
+        # Free filters first, per workflow: they cost nothing.
+        live: list[tuple[InboundMessage, Workflow, dict]] = []
+        for record, workflow in pairs:
+            entry = next((a for a in record.attachments or [] if a["index"] == i), None)
+            if entry is None or entry.get("outcome") not in (None, "pending"):
+                continue
+            att = Attachment(index=i, filename=entry["filename"],
+                             content_type=entry.get("content_type", ""),
+                             data=b"\0" * int(entry.get("size") or 0),
+                             inline=bool(entry.get("inline")))
+            why = ignore_reason(att, accepts(att.filename))
+            if why:
+                save(record, i, outcome="ignored", reason=why)
+            elif await _already_run(db, workflow.id, entry["sha256"], record.id):
+                save(record, i, outcome="duplicate",
+                     reason="the same file was already sent to this workflow")
+            else:
+                live.append((record, workflow, entry))
+        await db.commit()
+        if not live:
+            continue
+
+        filename = live[0][2]["filename"]
+        try:
+            data = await asyncio.to_thread(_read_attachment, live[0][2]["url"])
+            preview, text = await _preview(filename, data)
+            candidates = [await _candidate(db, user, w, call_json) for _r, w, _e in live]
+            shortlisted = router.shortlist(preview, candidates)
+            kind, answers = await router.route(
+                call_json, email_note=note, filename=filename,
+                preview=preview, candidates=shortlisted,
+            )
+        except Exception as e:                            # noqa: BLE001
+            logger.exception("inbox: routing failed")
+            for record, _w, _e in live:
+                save(record, i, outcome="failed", reason=str(e)[:300])
+            await db.commit()
+            continue
+
         taken_by = [w.name for _r, w, _e in live
                     if answers.get(str(w.id), ("no", ""))[0] == "yes"]
         for record, workflow, _entry in live:

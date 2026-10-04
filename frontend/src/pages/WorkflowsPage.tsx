@@ -774,6 +774,8 @@ const RunNote = ({ run }: { run?: WorkflowRun }) => {
     cls = 'text-[#8A2020]';
   } else if (run.status === 'undone') {
     text = '· undone';
+  } else if (run.status === 'closed') {
+    text = '· nothing to add';
   }
   return <span className={`whitespace-nowrap ${cls}`}>{text}</span>;
 };
@@ -787,6 +789,7 @@ const STATUS: Record<string, { label: string; cls: string }> = {
   needs_review: { label: 'Added · rows held', cls: 'bg-[#FEF3DE] text-[#8A5C00]' },
   failed: { label: 'Failed', cls: 'bg-[#FDEAEA] text-[#8A2020]' },
   undone: { label: 'Undone', cls: 'bg-hover text-text-secondary' },
+  closed: { label: 'Nothing to add', cls: 'bg-hover text-text-secondary' },
 };
 
 const RunCard = ({
@@ -1173,7 +1176,8 @@ export const WorkflowsPage = () => {
 
   const pipelines = workflows.filter((w) => w.kind === 'pipeline');
   const replays = workflows.filter((w) => w.kind !== 'pipeline');
-  const waitingRun = runs.find((r) => r.status === 'ready');
+  // Waiting = nothing added yet, or some rows added and others still held.
+  const waitingRun = runs.find((r) => r.status === 'ready' || r.status === 'needs_review');
 
   const landWaiting = async () => {
     if (!waitingRun) return;
@@ -1494,6 +1498,15 @@ export const WorkflowsPage = () => {
                 <Trash2 size={15} />
               </button>
             </div>
+
+            {/* How the email router describes this workflow. Shown so a file
+                that went to the wrong place can be traced to a wrong card. */}
+            {selected.card && (
+              <div className="mt-2 text-[12.5px] text-text-secondary max-w-[980px]">
+                <span className="text-text-muted">What the AI thinks this workflow takes: </span>
+                {selected.card}
+              </div>
+            )}
 
             {/* 1 · 2 · 3 */}
             <div className="mt-5 grid grid-cols-1 md:grid-cols-3 gap-3">

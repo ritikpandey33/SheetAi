@@ -416,11 +416,14 @@ async def process_run(
 
 
 def _status_after_measure(run: WorkflowRun, measured: list[dict]) -> str:
-    """ready = nothing added yet. Once some rows are in, the run stays open
-    ("needs_review") while anything is still held or waiting to be added."""
-    if not run.landed:
-        return "ready"
+    """ready = rows are waiting to be added or decided on, none added yet.
+    closed = nothing was added and nothing is waiting (every row was a
+    duplicate, or left out) - it must not sit in "Waiting for you" forever.
+    Once some rows are in, the run stays open ("needs_review") while anything
+    is still held or waiting to be added."""
     pending = sum(m["plan"]["held"] + m["plan"]["landing"] for m in measured)
+    if not run.landed:
+        return "ready" if pending else "closed"
     return "needs_review" if pending else "landed"
 
 
@@ -808,7 +811,7 @@ async def act_on_rows(
     """The user's decision on held rows. Nothing is added to a sheet here:
     the run is measured again and the counts change; Add still does the adding."""
     run = await _run_or_404(run_id, current_user, db)
-    if run.status not in ("ready", "undone", "needs_review"):
+    if run.status not in ("ready", "undone", "needs_review", "closed"):
         raise HTTPException(status_code=400, detail="This run has nothing waiting to decide on.")
     ids = sorted({int(i) for i in body.rowids})
     if not ids:
@@ -944,6 +947,7 @@ async def land(
             status_code=400,
             detail={
                 "landed": "Everything in this run has been added.",
+                "closed": "This file has no rows to add.",
                 "failed": "This run failed and has nothing to land. Fix the "
                           "workflow, then reprocess it.",
             }.get(run.status, f"This run is not ready to land (status: {run.status})."),

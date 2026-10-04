@@ -226,7 +226,7 @@ export const RunPage = () => {
               >
                 <div className="text-[12.5px] font-mono text-text-primary truncate">{f.filename}</div>
                 <div className={`text-[12px] mt-1 ${f.held ? 'text-accent-amber-text' : 'text-accent-green-text'}`}>
-                  {rowsN(f.rows_in)} · {f.status === 'landed' ? 'added' : f.held ? `${n(f.held)} held` : 'ready'}
+                  {rowsN(f.rows_in)} · {f.status === 'landed' ? 'added' : f.held ? `${n(f.held)} held` : f.status === 'closed' ? 'nothing to add' : 'ready'}
                 </div>
               </button>
             ))}
