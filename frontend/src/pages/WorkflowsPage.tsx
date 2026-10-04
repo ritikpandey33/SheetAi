@@ -1175,6 +1175,12 @@ export const WorkflowsPage = () => {
     navigate('/workflows');
   };
 
+  // The builder's "or set it up with a form" link lands here.
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get('form') === '1') startNew();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const pipelines = workflows.filter((w) => w.kind === 'pipeline');
   const replays = workflows.filter((w) => w.kind !== 'pipeline');
   // Waiting = nothing added yet, or some rows added and others still held.
@@ -1254,7 +1260,7 @@ export const WorkflowsPage = () => {
                 </p>
               </div>
               <button
-                onClick={startNew}
+                onClick={() => navigate('/workflows/new')}
                 className="flex items-center gap-1.5 h-10 px-4 rounded-lg bg-brand text-white text-[13px] font-medium hover:bg-brand-hover"
               >
                 <Plus size={16} /> New workflow
@@ -1355,7 +1361,7 @@ export const WorkflowsPage = () => {
                   <div className="text-[13px] text-text-secondary mt-1">
                     Create one to have files checked and added to a sheet as they arrive.
                   </div>
-                  <button onClick={startNew} className={`${btnPrimary} mt-4`}>
+                  <button onClick={() => navigate('/workflows/new')} className={`${btnPrimary} mt-4`}>
                     New workflow
                   </button>
                 </div>

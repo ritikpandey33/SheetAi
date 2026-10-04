@@ -60,6 +60,10 @@ from app.api.workflow_runs import router as runs_router, workflow_router as work
 app.include_router(workflow_runs_router, prefix="/api/workflows", tags=["Workflows"])
 app.include_router(runs_router, prefix="/api/workflow-runs", tags=["Workflows"])
 
+# Building a workflow by describing it: chat -> draft -> tried on an example.
+from app.api.workflow_builder import router as workflow_builder_router
+app.include_router(workflow_builder_router, prefix="/api/workflow-builder", tags=["Workflows"])
+
 # The activity log: every event, read back from runs and emails.
 from app.api.workflow_activity import router as workflow_activity_router
 app.include_router(workflow_activity_router, prefix="/api/workflow-activity", tags=["Workflows"])

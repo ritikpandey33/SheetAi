@@ -29,6 +29,14 @@ export const streamWorkflowAssistant = (
   onEvent: (event: ChatStreamEvent) => void
 ): Promise<void> => streamEvents('/api/workflow-assistant/stream', body, signal, onEvent);
 
+/** Any streaming endpoint that speaks the same events (the workflow builder). */
+export const streamEventsFrom = (
+  path: string,
+  body: unknown,
+  signal: AbortSignal,
+  onEvent: (event: ChatStreamEvent) => void
+): Promise<void> => streamEvents(path, body, signal, onEvent);
+
 async function streamEvents(
   path: string,
   body: unknown,

@@ -9,6 +9,7 @@ import { SettingsPage } from './pages/SettingsPage';
 import { WorkflowsPage } from './pages/WorkflowsPage';
 import { RunPage } from './pages/RunPage';
 import { ActivityPage } from './pages/ActivityPage';
+import { BuilderPage } from './pages/BuilderPage';
 import { AssistantPanel } from './components/workflows/AssistantPanel';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { Layout } from './components/Layout';
@@ -96,6 +97,18 @@ function App() {
             }
           />
         ))}
+        {/* A new workflow, set up by describing it. Its own conversation, so
+            no assistant panel beside it. */}
+        <Route
+          path="/workflows/new"
+          element={
+            <ProtectedRoute>
+              <Layout>
+                <BuilderPage />
+              </Layout>
+            </ProtectedRoute>
+          }
+        />
         {/* Everything the workflows did. Declared as its own route so "activity"
             is never read as a workflow id. */}
         <Route
