@@ -14,6 +14,10 @@ file, talk to it in plain English, get clean, queryable data back at any scale. 
   dates rather than trusting the tail.
 - Doc map + how docs are organised: **`docs/README.md`**.
 
+> **⏸ Paused 2026-10-05. Read `docs/work_progress/2026-10-05-handoff-where-we-stopped.md`
+> first** — what was built 1-4 Oct, what the user has and has not tested, the problems found,
+> and what is open. Work is on branch `new-frame` (pushed), not yet merged into `main`.
+>
 > **🟢 No open problem files (2026-10-03).** The attachment-replay bug and the dead
 > `transforms.py` were both fixed; the lessons are in `docs/decisions.md`.
 > **Current work: pipeline workflows** — a file arrives, is cleaned and checked, and lands in a
