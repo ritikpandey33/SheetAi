@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import Boolean, Column, String, DateTime, ForeignKey, Integer, JSON, text
+from sqlalchemy import Boolean, Column, String, DateTime, ForeignKey, Integer, JSON, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import relationship
 from .session import Base
@@ -281,15 +281,21 @@ class InboundMessage(Base):
     sender to send it again.
     """
     __tablename__ = "inbound_messages"
+    # One record per workflow that received the email: a sender can be on
+    # several workflows, in several accounts, and each gets its own copy.
+    __table_args__ = (
+        UniqueConstraint("message_id", "workflow_id", name="uq_inbound_message_per_workflow"),
+    )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), index=True, nullable=True)
     # Provenance, not a foreign key: deleting a workflow deletes its messages
     # explicitly (api/workflows.py), and an unknown address has no workflow.
     workflow_id = Column(UUID(as_uuid=True), index=True, nullable=True)
-    # The email's own Message-ID. Unique, so polling the same message twice
-    # (a crash between processing and marking it read) cannot run it twice.
-    message_id = Column(String, nullable=False, unique=True)
+    # The email's own Message-ID. Unique together with the workflow, so polling
+    # the same message twice (a crash between processing and labelling it)
+    # cannot run it twice in the same workflow.
+    message_id = Column(String, nullable=False, index=True)
     from_addr = Column(String, nullable=True)
     to_addr = Column(String, nullable=True)
     subject = Column(String, nullable=True)

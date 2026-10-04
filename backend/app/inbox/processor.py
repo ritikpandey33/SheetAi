@@ -6,9 +6,14 @@ ORDER OF DECISIONS (cheapest first, and nothing is ever dropped silently)
 -----------------------------------------------------------------------
 1. Record the message and store every attachment's bytes — before anything
    else, so whatever happens next can be retried.
-2. Which workflow? From the `+tag` it was sent to. None -> `no_workflow`.
-3. Allowed sender? Otherwise `unknown_sender`: held with its attachments,
-   one click away from being processed once the sender is allowed.
+2. Which workflows? EVERY email-enabled workflow that lists the sender, in
+   whichever account it lives. One sender writes to several people at a
+   company, and sends different documents at different times; who the mail is
+   for is not something the address decides. Each workflow gets its OWN record
+   of the message, its own copy of the attachments and its own decisions.
+   (A `+tag` address, where one is used, names a single workflow instead.)
+3. Allowed sender? Only asked on the `+tag` path; by-sender mail is allowed by
+   definition. Otherwise `unknown_sender`: held, one click from being processed.
 4. Per attachment: free filters (logos, file types, a file already run for
    this workflow), then the relevance check, then `run_file` — the same entry
    point the drop zone uses.
@@ -126,6 +131,13 @@ def _always_allowed(user: User, mailbox: str) -> list[str]:
 
 # ── Reading an attachment's start, for the relevance check ───────────────────
 
+# Parsed document text by content hash. An email delivered to three workflows
+# carries the same PDF three times; the parser is the paid, slow step, so it
+# runs once per file. Small and in-process: it only has to outlive one poll.
+_parsed: dict[str, str] = {}
+_PARSED_MAX = 64
+
+
 async def _preview(filename: str, data: bytes) -> tuple[str, Optional[str]]:
     """(text for the relevance check, full parsed text for a document or None).
 
@@ -136,8 +148,15 @@ async def _preview(filename: str, data: bytes) -> tuple[str, Optional[str]]:
 
     ext = file_ext(filename)
     if ext in _DOCUMENTS:
+        import hashlib
         from app.files.parsers import parse_file_bytes_to_markdown
-        text = await parse_file_bytes_to_markdown(data, filename)
+        key = hashlib.sha256(data).hexdigest()
+        text = _parsed.get(key)
+        if text is None:
+            text = await parse_file_bytes_to_markdown(data, filename)
+            if len(_parsed) >= _PARSED_MAX:
+                _parsed.pop(next(iter(_parsed)))
+            _parsed[key] = text
         return text, text
     if ext == "csv":
         return data[:4_000].decode("utf-8", errors="replace"), None
@@ -184,7 +203,6 @@ async def process_attachments(
     *,
     only: Optional[int] = None,
     check_relevance: bool = True,
-    alternatives: Optional[list[Workflow]] = None,
 ) -> None:
     """Decide and run each pending attachment. Commits as it goes, so a crash
     halfway leaves the finished attachments recorded.
@@ -192,10 +210,8 @@ async def process_attachments(
     `only` processes one attachment (the user pressed "process anyway"), with
     the relevance check skipped — the user has already decided.
 
-    `alternatives`: other workflows the same sender feeds. Each attachment is
-    offered to `workflow` first and then to them, and runs in the first one
-    whose relevance check says yes — one supplier sending both invoices and
-    delivery notes, to two workflows, from one address.
+    Each workflow decides on its own copy of the message. The same file reaching
+    two workflows is not a duplicate: "already sent" is asked per workflow.
     """
     from app.api.workflow_runs import accepts, run_file
     from app.ai.llm_json import call_json
@@ -205,7 +221,6 @@ async def process_attachments(
         to_addrs=[], subject=record.subject or "", body_text=record.body_text or "",
         received_at=record.received_at or datetime.utcnow(),
     ))
-    columns_by: dict = {}
 
     for entry in list(record.attachments or []):
         i = entry["index"]
@@ -240,36 +255,25 @@ async def process_attachments(
         try:
             data = await asyncio.to_thread(_read_attachment, entry["url"])
             preview, text = await _preview(entry["filename"], data)
-            chosen = workflow
             if check_relevance and only is None:
-                decision, reason = "no", ""
-                for candidate in [workflow, *(alternatives or [])]:
-                    if candidate.id not in columns_by:
-                        columns_by[candidate.id] = await _target_columns(db, user, candidate)
-                    d, r = await triage.decide(
-                        call_json,
-                        workflow_name=candidate.name, columns=columns_by[candidate.id],
-                        instructions=(candidate.source or {}).get("instructions") or "",
-                        email_note=note, filename=entry["filename"], preview=preview,
-                    )
-                    if d == "yes":
-                        decision, reason, chosen = d, r, candidate
-                        break
-                    if d == "unsure" and decision == "no":
-                        decision, reason = d, r
-                    elif decision == "no" and not reason:
-                        reason = r
+                columns = await _target_columns(db, user, workflow)
+                decision, reason = await triage.decide(
+                    call_json,
+                    workflow_name=workflow.name, columns=columns,
+                    instructions=(workflow.source or {}).get("instructions") or "",
+                    email_note=note, filename=entry["filename"], preview=preview,
+                )
                 if decision != "yes":
                     save(outcome="skipped" if decision == "no" else "unsure", reason=reason)
                     await db.commit()
                     continue
             run = await run_file(
-                db, user, chosen, data, entry["filename"],
+                db, user, workflow, data, entry["filename"],
                 text=text, email_note=note, inbound_message_id=record.id,
             )
             save(outcome="run", run_id=str(run.id), run_status=run.status,
-                 reason=run.error or "", workflow_id=str(chosen.id),
-                 workflow_name=chosen.name)
+                 reason=run.error or "", workflow_id=str(workflow.id),
+                 workflow_name=workflow.name)
         except HTTPException as e:
             save(outcome="failed", reason=str(e.detail))
         except Exception as e:                            # noqa: BLE001
@@ -282,40 +286,70 @@ async def process_attachments(
 
 async def handle_message(
     db: AsyncSession, raw: bytes, mailbox: str
-) -> Optional[InboundMessage]:
-    """Record an email and act on it. Idempotent on Message-ID.
+) -> list[InboundMessage]:
+    """Record an email for every workflow it is for, and act on each copy.
 
-    Returns None for mail that is not for any workflow — the user's own
-    everyday mail — which is not recorded at all.
+    Idempotent per (Message-ID, workflow). Returns [] for mail that is not for
+    any workflow — the user's own everyday mail — which is not recorded at all.
     """
     mail = parse_message(raw)
-    existing = (
-        await db.execute(
-            select(InboundMessage).where(InboundMessage.message_id == mail.message_id)
-        )
-    ).scalars().first()
+
+    tag = tag_for(mailbox, mail.to_addrs)
+    if tag:
+        workflow = await workflow_for_tag(db, tag)
+        enabled = workflow is not None and bool((workflow.source or {}).get("email_enabled"))
+        targets: list[tuple[Optional[Workflow], bool]] = [(workflow if enabled else None, False)]
+        owner = workflow.user_id if workflow else None
+    else:
+        # The ordinary case: a supplier wrote to the address they already know.
+        # Every workflow that lists them receives it.
+        matches = await workflows_for_sender(db, mail.from_addr, mail.received_at)
+        if not matches:
+            return []
+        targets = [(w, True) for w in matches]
+        owner = None
+
+    records: list[InboundMessage] = []
+    failed: Optional[Exception] = None
+    for workflow, by_sender in targets:
+        # One workflow failing must not stop the others receiving the mail.
+        try:
+            records.append(
+                await _deliver(db, mail, mailbox, workflow, by_sender, tag, owner)
+            )
+        except Exception as e:                            # noqa: BLE001
+            await db.rollback()
+            logger.exception(
+                "inbox: delivery to workflow %s failed", getattr(workflow, "id", None)
+            )
+            failed = e
+    if failed is not None:
+        # Raised AFTER the others were served: the caller leaves the mail
+        # unlabelled, the next poll offers it again, and the workflows that
+        # already have it skip it (idempotent per workflow).
+        raise failed
+    return records
+
+
+async def _deliver(
+    db: AsyncSession, mail: InboundMail, mailbox: str,
+    workflow: Optional[Workflow], by_sender: bool, tag: Optional[str], owner,
+) -> InboundMessage:
+    """One workflow's copy of the message: record it, then process it."""
+    workflow_id = workflow.id if workflow is not None else None
+    same = select(InboundMessage).where(InboundMessage.message_id == mail.message_id)
+    same = same.where(
+        InboundMessage.workflow_id == workflow_id if workflow_id is not None
+        else InboundMessage.workflow_id.is_(None)
+    )
+    existing = (await db.execute(same)).scalars().first()
     if existing is not None:
         return existing
 
-    tag = tag_for(mailbox, mail.to_addrs)
-    alternatives: list[Workflow] = []
-    if tag:
-        workflow = await workflow_for_tag(db, tag)
-        by_sender = False
-    else:
-        # The ordinary case: a supplier wrote to the address they already know.
-        # Which workflow is decided by who they are.
-        matches = await workflows_for_sender(db, mail.from_addr, mail.received_at)
-        if not matches:
-            return None
-        workflow, alternatives = matches[0], matches[1:]
-        by_sender = True
-    enabled = workflow is not None and bool((workflow.source or {}).get("email_enabled"))
-
     record = InboundMessage(
         id=uuid.uuid4(),
-        user_id=workflow.user_id if workflow else None,
-        workflow_id=workflow.id if enabled else None,
+        user_id=workflow.user_id if workflow else owner,
+        workflow_id=workflow_id,
         message_id=mail.message_id,
         from_addr=mail.from_addr,
         to_addr=next((a for a in mail.to_addrs if "+" in a), ", ".join(mail.to_addrs))[:300],
@@ -325,6 +359,8 @@ async def handle_message(
         status="received",
         attachments=[],
     )
+    # Stored per record, not shared: deleting one workflow removes its messages
+    # and their files, and must not take another workflow's copy with it.
     stored = []
     for att in mail.attachments:
         url = await asyncio.to_thread(_store_attachment, record.id, att)
@@ -336,7 +372,7 @@ async def handle_message(
     record.attachments = stored
     db.add(record)
 
-    if not enabled:
+    if workflow is None:
         record.status = "no_workflow"
         record.error = (
             f"Nothing is set up to receive mail at +{tag}." if tag
@@ -363,5 +399,5 @@ async def handle_message(
 
     record.status = "processed"
     await db.commit()
-    await process_attachments(db, record, workflow, user, alternatives=alternatives)
+    await process_attachments(db, record, workflow, user)
     return record
