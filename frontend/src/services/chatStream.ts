@@ -1,5 +1,5 @@
 /**
- * Client for POST /api/ai/chat/stream — a chat turn reported as it happens.
+ * Client for the streaming chat endpoints — a turn reported as it happens.
  *
  * Server-sent events over a POST, so `fetch` rather than EventSource (which
  * can only GET) and rather than axios (which hands over the body only once it
@@ -15,13 +15,28 @@ export type ChatStreamEvent =
   | { type: 'done'; response: any }
   | { type: 'error'; status: number; detail: string };
 
-export async function streamChat(
+/** The sheet chat. */
+export const streamChat = (
+  body: unknown,
+  signal: AbortSignal,
+  onEvent: (event: ChatStreamEvent) => void
+): Promise<void> => streamEvents('/api/ai/chat/stream', body, signal, onEvent);
+
+/** The assistant on the workflow screens (read-only answers). */
+export const streamWorkflowAssistant = (
+  body: { workflow_id?: string; run_id?: string; message: string; history: { role: string; content: string }[] },
+  signal: AbortSignal,
+  onEvent: (event: ChatStreamEvent) => void
+): Promise<void> => streamEvents('/api/workflow-assistant/stream', body, signal, onEvent);
+
+async function streamEvents(
+  path: string,
   body: unknown,
   signal: AbortSignal,
   onEvent: (event: ChatStreamEvent) => void
 ): Promise<void> {
   const token = localStorage.getItem('token');
-  const res = await fetch(`${import.meta.env.VITE_API_URL || ''}/api/ai/chat/stream`, {
+  const res = await fetch(`${import.meta.env.VITE_API_URL || ''}${path}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

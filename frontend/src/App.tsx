@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, useParams } from 'react-router-dom';
 import { useEffect } from 'react';
 import { LoginPage } from './pages/LoginPage';
 import { RegisterPage } from './pages/RegisterPage';
@@ -8,12 +8,25 @@ import { ProjectPage } from './pages/ProjectPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { WorkflowsPage } from './pages/WorkflowsPage';
 import { RunPage } from './pages/RunPage';
+import { AssistantPanel } from './components/workflows/AssistantPanel';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { Layout } from './components/Layout';
 import UniverTest from './pages/UniverTest';
 import BenchPage from './pages/BenchPage';
 import WindowedBenchPage from './pages/WindowedBenchPage';
 import { useUserStore } from './stores/userStore';
+
+/** A workflow screen with the assistant beside it. The assistant's subject is
+ *  whatever the URL names: a file, a workflow, or all of them. */
+const WithAssistant = ({ children }: { children: React.ReactNode }) => {
+  const { workflowId, runId } = useParams();
+  return (
+    <div className="flex flex-1 min-h-0 min-w-0">
+      {children}
+      <AssistantPanel workflowId={workflowId} runId={runId} />
+    </div>
+  );
+};
 
 function App() {
   const fetchUser = useUserStore((state) => state.fetchUser);
@@ -74,7 +87,9 @@ function App() {
             element={
               <ProtectedRoute>
                 <Layout>
-                  <WorkflowsPage />
+                  <WithAssistant>
+                    <WorkflowsPage />
+                  </WithAssistant>
                 </Layout>
               </ProtectedRoute>
             }
@@ -86,7 +101,9 @@ function App() {
           element={
             <ProtectedRoute>
               <Layout>
-                <RunPage />
+                <WithAssistant>
+                  <RunPage />
+                </WithAssistant>
               </Layout>
             </ProtectedRoute>
           }

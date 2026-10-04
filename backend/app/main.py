@@ -60,6 +60,10 @@ from app.api.workflow_runs import router as runs_router, workflow_router as work
 app.include_router(workflow_runs_router, prefix="/api/workflows", tags=["Workflows"])
 app.include_router(runs_router, prefix="/api/workflow-runs", tags=["Workflows"])
 
+# The assistant on the workflow screens: read-only answers from live state.
+from app.api.workflow_assistant import router as workflow_assistant_router
+app.include_router(workflow_assistant_router, prefix="/api/workflow-assistant", tags=["Workflows"])
+
 # Email intake: a workflow's own address, read from one IMAP mailbox.
 from app.api.inbox import router as inbox_router, workflow_router as workflow_inbox_router
 app.include_router(workflow_inbox_router, prefix="/api/workflows", tags=["Workflows"])
