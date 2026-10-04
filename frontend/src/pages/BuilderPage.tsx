@@ -42,6 +42,8 @@ interface Draft {
   rules: DraftRule[];
   instructions: string;
   sample_sheet_id: string | null;
+  /** target column -> `s."incoming column"`, only where the names differ */
+  mapping: Record<string, string>;
 }
 interface Msg {
   id: string;
@@ -63,7 +65,14 @@ interface TryResult {
 
 const EMPTY: Draft = {
   name: '', target_sheet_id: null, senders: [], auto_land: null,
-  dedupe_key: [], rules: [], instructions: '', sample_sheet_id: null,
+  dedupe_key: [], rules: [], instructions: '', sample_sheet_id: null, mapping: {},
+};
+
+/** `s."Their Column"` <-> Their Column */
+const asExpr = (col: string) => `s."${col.replace(/"/g, '""')}"`;
+const fromExpr = (expr: string | undefined) => {
+  const m = /^s\."((?:[^"]|"")+)"$/.exec((expr ?? '').trim());
+  return m ? m[1].replace(/""/g, '"') : '';
 };
 const STORE = 'sheetai.workflowDraft';
 const HELLO: Msg = {
@@ -83,14 +92,20 @@ const label = 'text-[10.5px] font-semibold tracking-wider text-text-muted';
 const n = (v: number | undefined) => (v ?? 0).toLocaleString();
 const rowsN = (v: number) => `${n(v)} ${v === 1 ? 'row' : 'rows'}`;
 
-const load = (): { draft: Draft; messages: Msg[]; sampleName: string | null } => {
+const load = (): { draft: Draft; messages: Msg[]; sampleName: string | null; sampleCols: string[] } => {
   try {
     const raw = JSON.parse(localStorage.getItem(STORE) || 'null');
-    if (raw?.draft) return { draft: { ...EMPTY, ...raw.draft }, messages: raw.messages?.length ? raw.messages : [HELLO], sampleName: raw.sampleName ?? null };
+    if (raw?.draft)
+      return {
+        draft: { ...EMPTY, ...raw.draft },
+        messages: raw.messages?.length ? raw.messages : [HELLO],
+        sampleName: raw.sampleName ?? null,
+        sampleCols: raw.sampleCols ?? [],
+      };
   } catch {
     /* unreadable: start clean */
   }
-  return { draft: EMPTY, messages: [HELLO], sampleName: null };
+  return { draft: EMPTY, messages: [HELLO], sampleName: null, sampleCols: [] };
 };
 
 export const BuilderPage = () => {
@@ -100,6 +115,9 @@ export const BuilderPage = () => {
   const [draft, setDraft] = useState<Draft>(initial.draft);
   const [messages, setMessages] = useState<Msg[]>(initial.messages);
   const [sampleName, setSampleName] = useState<string | null>(initial.sampleName);
+  // The example file's own column names: what a target column can be filled from.
+  const [sampleCols, setSampleCols] = useState<string[]>(initial.sampleCols);
+  const [showMatch, setShowMatch] = useState(false);
   const [input, setInput] = useState('');
   const [running, setRunning] = useState(false);
   const [targetCols, setTargetCols] = useState<string[]>([]);
@@ -128,12 +146,12 @@ export const BuilderPage = () => {
     try {
       localStorage.setItem(
         STORE,
-        JSON.stringify({ draft, sampleName, messages: messages.filter((m) => !m.live).slice(-40) })
+        JSON.stringify({ draft, sampleName, sampleCols, messages: messages.filter((m) => !m.live).slice(-40) })
       );
     } catch {
       /* storage full or unavailable: the draft still works this session */
     }
-  }, [draft, messages, sampleName]);
+  }, [draft, messages, sampleName, sampleCols]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -172,6 +190,7 @@ export const BuilderPage = () => {
         sample_sheet_id: draft.sample_sheet_id,
         dedupe_key: draft.dedupe_key,
         rules: draft.rules,
+        mapping: draft.mapping,
       })
       .then((r) => {
         if (cancelled) return;
@@ -200,7 +219,7 @@ export const BuilderPage = () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft.target_sheet_id, draft.sample_sheet_id, draft.dedupe_key.join('|'), ruleSig]);
+  }, [draft.target_sheet_id, draft.sample_sheet_id, draft.dedupe_key.join('|'), ruleSig, JSON.stringify(draft.mapping)]);
 
   // ── Conversation ───────────────────────────────────────────────────────────
   const send = async (text: string) => {
@@ -305,9 +324,61 @@ export const BuilderPage = () => {
         headers: { 'Content-Type': 'multipart/form-data' },
       });
       await discardSample(draft.sample_sheet_id);
+      // Which of the file's columns fills which column of the sheet. Same
+      // names match on their own; the AI proposes the rest, and it is shown
+      // for correction rather than applied out of sight.
+      let mapping: Record<string, string> = {};
+      let cols: string[] = r.data.columns ?? [];
+      let matchNote = '';
+      try {
+        const m = await api.post('/api/workflow-builder/mapping', {
+          target_sheet_id: draft.target_sheet_id,
+          sample_sheet_id: r.data.sample_sheet_id,
+        });
+        cols = m.data.incoming_columns ?? cols;
+        mapping = Object.fromEntries(
+          Object.entries(m.data.proposed as Record<string, string>).map(([t, c]) => [t, asExpr(c)])
+        );
+        const proposed = Object.entries(m.data.proposed as Record<string, string>);
+        if (proposed.length) {
+          matchNote =
+            `The file's column names differ from the sheet's, so I matched ${proposed.length} of them: ` +
+            proposed.slice(0, 6).map(([t, c]) => `“${c}” → ${t}`).join(', ') +
+            (proposed.length > 6 ? ', …' : '') +
+            '. Check them under **See column match**.';
+          setShowMatch(true);
+        }
+        if ((m.data.unfilled ?? []).length)
+          matchNote += ` I could not find anything for: ${m.data.unfilled.join(', ')} — these would be left blank.`;
+      } catch {
+        /* no proposal: same-named columns still match, the rest can be set by hand */
+      }
+      // A check runs on the INCOMING file, so it has to name that file's
+      // columns. Checks written before this file was known name the sheet's
+      // columns; where the names differ they are written again, same words.
+      let rules = draft.rules;
+      if (Object.keys(mapping).length && rules.length) {
+        const rewritten: DraftRule[] = [];
+        for (const rule of rules) {
+          try {
+            const w = await api.post('/api/workflow-builder/rule', {
+              text: rule.text || rule.name,
+              target_sheet_id: draft.target_sheet_id,
+              sample_sheet_id: r.data.sample_sheet_id,
+            });
+            rewritten.push(w.data);
+          } catch (e) {
+            rewritten.push({ ...rule, predicate_sql: '', problem: workflowError(e) });
+          }
+        }
+        rules = rewritten;
+      }
+      if (matchNote)
+        setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: 'assistant', content: matchNote }]);
       announce.current = true;
       setSampleName(r.data.filename);
-      setDraft((d) => ({ ...d, sample_sheet_id: r.data.sample_sheet_id }));
+      setSampleCols(cols);
+      setDraft((d) => ({ ...d, sample_sheet_id: r.data.sample_sheet_id, mapping, rules }));
     } catch (e) {
       setError(workflowError(e));
     } finally {
@@ -322,6 +393,7 @@ export const BuilderPage = () => {
     setDraft(EMPTY);
     setMessages([HELLO]);
     setSampleName(null);
+    setSampleCols([]);
     setTried(null);
     setError(null);
   };
@@ -337,7 +409,7 @@ export const BuilderPage = () => {
     try {
       const w = await createPipeline({
         name: draft.name.trim(),
-        targets: [{ sheet_id: draft.target_sheet_id, mapping: {}, dedupe_key: draft.dedupe_key }],
+        targets: [{ sheet_id: draft.target_sheet_id, mapping: draft.mapping, dedupe_key: draft.dedupe_key }],
         rules: usable.map(({ problem: _p, sample_check: _s, ...r }) => r),
         auto_land: draft.auto_land === true,
         instructions: draft.instructions,
@@ -464,7 +536,8 @@ export const BuilderPage = () => {
                   if (id !== draft.target_sheet_id) {
                     discardSample(draft.sample_sheet_id);
                     setSampleName(null);
-                    setDraft({ ...draft, target_sheet_id: id, dedupe_key: [], sample_sheet_id: null });
+                    setSampleCols([]);
+                    setDraft({ ...draft, target_sheet_id: id, dedupe_key: [], sample_sheet_id: null, mapping: {} });
                   }
                 }}
                 className="mt-2 w-full h-9 rounded-lg border border-border bg-white px-2.5 text-[13.5px] font-semibold text-text-primary outline-none focus:border-brand"
@@ -485,6 +558,60 @@ export const BuilderPage = () => {
               {tried && tried.plan.columns_empty.length > 0 && (
                 <div className="text-[11.5px] text-accent-amber-text mt-1">
                   Not in the example file: {tried.plan.columns_empty.join(', ')} — these would be left blank.
+                </div>
+              )}
+              {target && (
+                <button
+                  className="mt-2 text-[12.5px] text-brand-text font-medium hover:underline"
+                  onClick={() => setShowMatch(!showMatch)}
+                >
+                  {showMatch ? 'Hide column match' : 'See column match'}
+                  {Object.keys(draft.mapping).length > 0 && ` · ${Object.keys(draft.mapping).length} set`}
+                </button>
+              )}
+              {showMatch && target && (
+                <div className="mt-2 border border-border rounded-lg overflow-hidden">
+                  {sampleCols.length === 0 ? (
+                    <div className="px-3 py-2.5 text-[12px] text-text-muted">
+                      Columns with the same name match on their own. Drop an example file below and I will match
+                      the ones named differently — you can correct them here.
+                    </div>
+                  ) : (
+                    <div className="max-h-[260px] overflow-y-auto">
+                      {targetCols.map((t) => {
+                        const same = sampleCols.find((c) => c.trim().toLowerCase() === t.trim().toLowerCase());
+                        const chosen = fromExpr(draft.mapping[t]);
+                        return (
+                          <div key={t} className="flex items-center gap-2 px-3 py-1.5 border-t border-border first:border-t-0 text-[12.5px]">
+                            <span className="w-[42%] truncate text-text-primary" title={t}>{t}</span>
+                            <span className="text-text-muted">←</span>
+                            <select
+                              value={chosen || (same ? '__same__' : '')}
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                const next = { ...draft.mapping };
+                                if (!v || v === '__same__') delete next[t];
+                                else next[t] = asExpr(v);
+                                setDraft({ ...draft, mapping: next });
+                              }}
+                              className={`flex-1 min-w-0 h-7 rounded-md border px-1.5 text-[12px] outline-none ${
+                                chosen || same ? 'border-border text-text-primary' : 'border-accent-amber-text/40 text-accent-amber-text'
+                              }`}
+                            >
+                              {same ? (
+                                <option value="__same__">{same} (same name)</option>
+                              ) : (
+                                <option value="">(nothing — left blank)</option>
+                              )}
+                              {sampleCols.filter((c) => c !== same).map((c) => (
+                                <option key={c} value={c}>{c}</option>
+                              ))}
+                            </select>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -643,7 +770,8 @@ export const BuilderPage = () => {
                   onClick={() => {
                     discardSample(draft.sample_sheet_id);
                     setSampleName(null);
-                    setDraft({ ...draft, sample_sheet_id: null });
+                    setSampleCols([]);
+                    setDraft({ ...draft, sample_sheet_id: null, mapping: {} });
                   }}
                 >
                   Remove

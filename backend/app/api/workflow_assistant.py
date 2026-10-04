@@ -212,6 +212,12 @@ async def _run_context(db: AsyncSession, user: User, run: WorkflowRun, w: Workfl
             for a in msg.attachments or []:
                 out.append(f"  {a.get('filename')}: {a.get('outcome')}"
                            + (f" - {a.get('reason')}" if a.get("reason") else ""))
+    log = (run.report or {}).get("log") or []
+    if log:
+        out.append("WHAT HAS BEEN DONE TO THIS FILE SO FAR (oldest first, times in UTC):")
+        for e in log:
+            extra = ", ".join(f"{k}={v}" for k, v in e.items() if k not in ("at", "action"))
+            out.append(f"  {str(e.get('at'))[:19]} {e.get('action')} ({extra})")
     d = _decisions(run)
     if d["add"] or d["exclude"]:
         out.append(f"THE USER'S CHOICES SO FAR: {len(d['add'])} row(s) marked 'add anyway', "

@@ -125,6 +125,9 @@ class Draft(BaseModel):
     rules: list[dict] = []
     instructions: str = ""
     sample_sheet_id: Optional[str] = None
+    # target column -> SQL over the incoming file (`s."Their Column"`). Only the
+    # columns whose names differ; same-named columns match on their own.
+    mapping: dict = {}
 
 
 class ChatRequest(BaseModel):
@@ -234,6 +237,8 @@ async def _apply(db: AsyncSession, user: User, old: Draft, params: dict, sheets:
         instructions=str(params.get("instructions") or "")[:1500],
         # A different target makes the staged example meaningless.
         sample_sheet_id=old.sample_sheet_id if target == old.target_sheet_id else None,
+        # The conversation does not touch the column match; a new target voids it.
+        mapping=old.mapping if target == old.target_sheet_id else {},
     ), notes
 
 
@@ -261,6 +266,7 @@ async def builder_chat(
                 current = request.draft.model_dump()
                 current["rules"] = [r.get("text") for r in request.draft.rules]
                 current.pop("sample_sheet_id", None)
+                current.pop("mapping", None)
                 messages = [
                     {"role": "system", "content": _SYSTEM},
                     {"role": "system", "content": "YOUR SHEETS:\n" + listing},
@@ -404,6 +410,94 @@ async def builder_discard_sample(
         await purge_sheets(db, [sheet])
         await db.commit()
     return {"deleted": sheet is not None}
+
+
+# ── Which incoming column fills which column of the sheet ────────────────────
+
+_MAP_SYSTEM = """You match the columns of an incoming file to the columns of a target sheet.
+
+Return ONLY a JSON object: {"mapping": {"<target column>": "<incoming column>" or null}}
+Give an entry for EVERY target column listed. Choose the incoming column that holds the same
+information, or null when none does. Go by meaning and by the sample values, not only by the
+name: "Qty" is "Units Sold", "Order No." is "Order ID", "Price/unit" is "Unit Price". Use each
+incoming column at most once. Never invent a column name - use the incoming names exactly."""
+
+
+class MappingRequest(BaseModel):
+    target_sheet_id: str
+    sample_sheet_id: str
+
+
+def _sample_values(url: str, deltas: list[dict]) -> dict[str, list[str]]:
+    con = pl.open_sample_connection(url, deltas)
+    try:
+        return pl.sample_values(con)
+    finally:
+        con.close()
+
+
+@router.post("/mapping")
+async def builder_mapping(
+    body: MappingRequest,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Propose the column match between an example file and the target sheet.
+
+    Same-named columns (ignoring case and spaces) match without any model.
+    Only the leftovers are asked about, in one call, and every answer is
+    checked against the real column names before it is returned - a proposal
+    the user corrects in the page, never something applied silently.
+    """
+    from app.ai.llm_json import call_json
+    from app.files.extract import UNVERIFIED
+
+    target_cols = await _columns_of(db, current_user, body.target_sheet_id)
+    sample = await _own_sheet(db, current_user, body.sample_sheet_id)
+    if not target_cols or sample is None or not sample.base_file_url:
+        raise HTTPException(status_code=400, detail="Pick the sheet and drop an example file first.")
+    incoming = [c for c in await _columns_of(db, current_user, body.sample_sheet_id)
+                if c not in (UNVERIFIED, "_source_file")]
+
+    by_name = {c.strip().lower(): c for c in incoming}
+    same = {t: by_name[t.strip().lower()] for t in target_cols if t.strip().lower() in by_name}
+    left_targets = [t for t in target_cols if t not in same]
+    left_incoming = [c for c in incoming if c not in same.values()]
+
+    proposed: dict[str, str] = {}
+    if left_targets and left_incoming:
+        try:
+            samples = await asyncio.to_thread(
+                _sample_values, sample.base_file_url, await get_deltas(db, sample.id)
+            )
+        except Exception:                                 # noqa: BLE001
+            samples = {}
+        user = "\n".join([
+            "TARGET COLUMNS TO FILL: " + json.dumps(left_targets, ensure_ascii=False),
+            "INCOMING COLUMNS (with a few of their values):",
+            *[f'- "{c}": ' + ", ".join(samples.get(c, [])[:4]) for c in left_incoming],
+        ])
+        try:
+            parsed = await call_json([
+                {"role": "system", "content": _MAP_SYSTEM},
+                {"role": "user", "content": user},
+            ])
+            used: set[str] = set()
+            for t, c in ((parsed or {}).get("mapping") or {}).items():
+                if t in left_targets and isinstance(c, str) and c in left_incoming and c not in used:
+                    proposed[t] = c
+                    used.add(c)
+        except Exception:                                 # noqa: BLE001
+            proposed = {}   # no proposal is fine: the user matches them by hand
+
+    return {
+        "incoming_columns": incoming,
+        "same_name": same,
+        # target column -> incoming column, for the columns whose names differ
+        "proposed": proposed,
+        "unfilled": [t for t in left_targets if t not in proposed],
+        "unused": [c for c in left_incoming if c not in proposed.values()],
+    }
 
 
 # ── Try the draft on the example ─────────────────────────────────────────────
