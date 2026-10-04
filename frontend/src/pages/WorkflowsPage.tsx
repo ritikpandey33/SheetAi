@@ -1093,6 +1093,27 @@ export const WorkflowsPage = () => {
     };
   }, [selectedId, selectedKind]);
 
+  // Files arrive on their own (email, an upload link), so the page has to
+  // look for them: without this a file that came in a minute ago stays
+  // invisible until a manual reload, and "Nothing has arrived yet" is a lie.
+  // Every 15 s, only while the tab is in front and nothing is being edited.
+  useEffect(() => {
+    if (creating || editing) return;
+    const tick = () => {
+      if (document.visibilityState !== 'visible') return;
+      loadSummary();
+      if (selectedId && selectedKind === 'pipeline') {
+        listRuns(selectedId).then(setRuns).catch(() => undefined);
+      }
+    };
+    const timer = setInterval(tick, 15000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [selectedId, selectedKind, creating, editing, loadSummary]);
+
   const save = async () => {
     setSaving(true);
     setError(null);
