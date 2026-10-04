@@ -24,6 +24,8 @@ file, talk to it in plain English, get clean, queryable data back at any scale. 
 > Email reads `INBOX_IMAP_USER` / `INBOX_IMAP_PASSWORD` from `backend/.env` (a throwaway Gmail)
 > and routes mail by SENDER, not by a `+tag`. **An email goes to EVERY workflow that lists
 > its sender, in every account (D27)**, one record per workflow; verified on real mail 2026-10-04.
+> Which workflow READS each attachment is one routing call per account (`app/inbox/router.py`,
+> D28): workflow cards, a no-model shortlist, then one decision; tested end to end 2026-10-04.
 > **State of the code:** every sheet is a Parquet base file + delta log; the AI reads and writes
 > through `run_sql` (D22); the agentic layer is built on **pydantic-ai** (`app/ai/agent.py`),
 > not LangChain; formatting is stored as rules. The DB is at migration `a3e8d5b1c704`.
